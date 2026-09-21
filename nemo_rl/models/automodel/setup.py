@@ -133,6 +133,20 @@ def _maybe_set_force_hf(automodel_kwargs: dict, model_config) -> None:
     automodel_kwargs["force_hf"] = True
 
 
+# DomynEdgeCPForCausalLM (see its modeling_domynedge.py module docstring) is
+# an SDPA-attention twin of DomynEdgeForCausalLM, built specifically so
+# context_parallel_size > 1 can shard it (the original hardcodes a direct
+# varlen-attn call that bypasses the SDPA hook CP relies on). It keeps the
+# same decoder-layer attribute names (attention/feedforward/*_norm) and the
+# same skip_lm_head/linear-CE-fusion contract as the original, so the two
+# DomynEdge-specific patches below apply identically to both architectures.
+# The varlen-attn and TP-head-sharding patches further down are deliberately
+# NOT extended to DomynEdgeCP: it never calls varlen_attn, and its intended
+# use (context_parallel_size > 1, tensor_parallel_size == 1) never exercises
+# the TP head-count rewrite either.
+_DOMYN_EDGE_ARCHITECTURES = {"DomynEdgeForCausalLM", "DomynEdgeCPForCausalLM"}
+
+
 def _maybe_patch_domyn_edge_activation_checkpointing(
     model, activation_checkpointing: bool
 ) -> None:
@@ -158,7 +172,7 @@ def _maybe_patch_domyn_edge_activation_checkpointing(
     if not activation_checkpointing:
         return
     architectures = getattr(getattr(model, "config", None), "architectures", None) or []
-    if not architectures or architectures[0] != "DomynEdgeForCausalLM":
+    if not architectures or architectures[0] not in _DOMYN_EDGE_ARCHITECTURES:
         return
 
     def _checkpointed_forward(
@@ -276,7 +290,7 @@ def _maybe_patch_domyn_edge_skip_lm_head_support(model) -> None:
     A forward-pre-hook on `lm_head` sidesteps all of that.
     """
     architectures = getattr(getattr(model, "config", None), "architectures", None) or []
-    if not architectures or architectures[0] != "DomynEdgeForCausalLM":
+    if not architectures or architectures[0] not in _DOMYN_EDGE_ARCHITECTURES:
         return
 
     lm_head = model.lm_head
