@@ -13,12 +13,14 @@
 # limitations under the License.
 
 """[CUSTOM-ENV-MASK-SAMPLE] Direct, fixture-light coverage of
-AsyncNemoGymRolloutImpl._result_to_completion's `truncated` computation, which now folds
-in any environment-reported `mask_sample` signal alongside the existing token-length
-check -- see rollout_manager.py's own comment for the full rationale (some NeMo-Gym
-environments, e.g. swe_agents, report failure modes `truncated`'s token-count check can't
-see: agent-internal max-iteration caps, eval/agent timeouts, a subprocess crash that
-produces zero messages).
+AsyncNemoGymRolloutImpl._result_to_completion's `truncated`/`env_masked` computation.
+`env_masked` surfaces any environment-reported `mask_sample` signal as its own field,
+decoupled from the length-based `truncated` check -- see rollout_manager.py's own comment
+for the full rationale (some NeMo-Gym environments, e.g. swe_agents, report failure modes
+`truncated`'s token-count check can't see: agent-internal max-iteration caps, eval/agent
+timeouts, a lost trajectory with zero messages; unlike length-truncation, these must
+unconditionally exclude the sample from the loss and GRPO baseline, not just conditionally
+per overlong_filtering/overlong_repetition config).
 """
 
 from nemo_rl.experience.rollout_manager import AsyncNemoGymRolloutImpl
@@ -61,33 +63,38 @@ def _make_result(token_counts: list[int], mask_sample: bool | None = None) -> di
 
 
 class TestResultToCompletionTruncated:
-    def test_neither_length_nor_mask_sample_not_truncated(self) -> None:
+    def test_neither_length_nor_mask_sample(self) -> None:
         impl = _make_impl(max_seq_len=100)
         result = _make_result([10, 10], mask_sample=False)
 
         completion = impl._result_to_completion(result)
 
         assert completion.truncated is False
+        assert completion.env_masked is False
 
-    def test_length_exactly_max_seq_len_is_truncated(self) -> None:
+    def test_length_exactly_max_seq_len_is_truncated_not_env_masked(self) -> None:
         impl = _make_impl(max_seq_len=20)
         result = _make_result([10, 10])  # sums to exactly max_seq_len
 
         completion = impl._result_to_completion(result)
 
         assert completion.truncated is True
+        assert completion.env_masked is False
 
-    def test_env_mask_sample_true_is_truncated_even_under_length_budget(self) -> None:
+    def test_env_mask_sample_true_is_env_masked_not_truncated(self) -> None:
         # The exact bug this fixes: swe_agents' own mask_sample (e.g. a lost-trajectory
-        # crash) must exclude the sample from the loss even when nowhere near max_seq_len.
+        # crash) must exclude the sample from the loss/baseline even when nowhere near
+        # max_seq_len -- and must do so unconditionally, so it's kept separate from
+        # `truncated` (whose loss-exclusion is conditional on overlong_filtering config).
         impl = _make_impl(max_seq_len=10_000)
         result = _make_result([10, 10], mask_sample=True)
 
         completion = impl._result_to_completion(result)
 
-        assert completion.truncated is True
+        assert completion.truncated is False
+        assert completion.env_masked is True
 
-    def test_missing_mask_sample_field_defaults_to_not_truncated_by_it(self) -> None:
+    def test_missing_mask_sample_field_defaults_to_not_env_masked(self) -> None:
         # Most environments (e.g. harbor_agent today) don't set this field at all --
         # must be a no-op for them, not an error or an accidental always-True.
         impl = _make_impl(max_seq_len=10_000)
@@ -96,6 +103,7 @@ class TestResultToCompletionTruncated:
         completion = impl._result_to_completion(result)
 
         assert completion.truncated is False
+        assert completion.env_masked is False
 
     def test_reward_passed_through(self) -> None:
         impl = _make_impl(max_seq_len=10_000)

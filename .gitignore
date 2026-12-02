@@ -47,3 +47,8 @@ code_snapshots*/
 
 # Claude Code review memory (local only)
 .claude/review-memory/
+
+# Claude Code agent worktrees (local only; full repo copies per sub-agent -- left ungitignored
+# this swelled past 14GB and broke Ray's working-dir packaging for `pytest`/`ray.init()`,
+# which zips the whole repo and has a hard 512MB cap)
+.claude/worktrees/

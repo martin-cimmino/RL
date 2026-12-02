@@ -223,6 +223,71 @@ def test_nemo_gym_postprocess_uses_batch_decode():
     assert nemo_gym_result["response"]["output"][1]["generation_str"] == "6 7"
 
 
+def test_nemo_gym_postprocess_mask_sample_returns_placeholder_instead_of_raising():
+    """[CUSTOM-ENV-MASK-SAMPLE] Audit item #22: a lost trajectory (no generation data,
+    agent crashed before producing any messages) previously raised a misleading
+    "prompt exceeds max_model_len" ValueError here -- which itself could throw
+    (apply_chat_template on an empty `input`) before the real message ever surfaced.
+    When the environment sets `mask_sample`, this must return a valid placeholder
+    instead of raising, so run_async_nemo_gym_rollout can exclude the sample from the
+    loss/baseline rather than the whole rollout batch crashing.
+    """
+
+    class _Tokenizer:
+        eos_token_id = 50256
+
+        def apply_chat_template(self, *args, **kwargs):
+            raise AssertionError(
+                "apply_chat_template must not be called on the mask_sample path"
+            )
+
+    nemo_gym_result = {
+        "response": {"output": []},
+        "responses_create_params": {"input": []},
+        "mask_sample": True,
+    }
+
+    class _MockSelf:
+        cfg = {}
+
+    result = (
+        NemoGym.__ray_metadata__.modified_class._postprocess_nemo_gym_to_nemo_rl_result(
+            _MockSelf(), nemo_gym_result, _Tokenizer()
+        )
+    )
+
+    assert len(result["message_log"]) == 2
+    assert result["message_log"][0]["role"] == "user"
+    assert result["message_log"][1]["role"] == "assistant"
+    assert result["message_log"][0]["token_ids"].tolist() == [50256]
+    assert result["message_log"][1]["token_ids"].tolist() == [50256]
+    assert result["input_message_log"] == [result["message_log"][0]]
+    assert result["full_result"] is nemo_gym_result
+
+
+def test_nemo_gym_postprocess_no_generation_data_without_mask_sample_still_raises():
+    """The pre-existing context-overflow guard must still fire when `mask_sample` isn't
+    set -- the new branch above must not swallow the real error case it was carved out
+    of."""
+
+    class _Tokenizer:
+        def apply_chat_template(self, input_messages, tokenize):
+            return [1, 2, 3]
+
+    nemo_gym_result = {
+        "response": {"output": []},
+        "responses_create_params": {"input": [{"role": "user", "content": "hi"}]},
+    }
+
+    class _MockSelf:
+        cfg = {}
+
+    with pytest.raises(ValueError, match="no generation data"):
+        NemoGym.__ray_metadata__.modified_class._postprocess_nemo_gym_to_nemo_rl_result(
+            _MockSelf(), nemo_gym_result, _Tokenizer()
+        )
+
+
 @pytest.mark.nemo_gym
 def test_nemo_gym_sanity(
     nemo_gym,

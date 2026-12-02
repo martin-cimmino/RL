@@ -438,6 +438,36 @@ Output prompt token IDs: {output_item_dict["prompt_token_ids"]}
                 output_item_dict["generation_str"] = generation_str
 
         if not nemo_rl_message_log:
+            # [CUSTOM-ENV-MASK-SAMPLE 2026-12-01] An environment-signaled unrecoverable failure
+            # (e.g. swe_agents' lost-trajectory case, audit item #22: the agent crashed before
+            # producing any messages) also lands here with no generation data.
+            # `mask_sample` on the raw result tells these apart. Build a minimal,
+            # fixed-shape placeholder instead of raising -- its content is irrelevant
+            # since run_async_nemo_gym_rollout (rollouts.py) zeroes this sample's loss_multiplier
+            # and excludes it from the GRPO baseline via the new `env_masked` batch field; it only
+            # needs to be non-degenerate so downstream token-count/shape code doesn't choke on a
+            # truly empty sequence.
+            if nemo_gym_result.get("mask_sample"):
+                placeholder_token_id = tokenizer.eos_token_id or 0
+                user_message = {
+                    "role": "user",
+                    "content": "",
+                    "token_ids": torch.tensor([placeholder_token_id]),
+                }
+                assistant_message = {
+                    "role": "assistant",
+                    "content": "",
+                    "token_ids": torch.tensor([placeholder_token_id]),
+                    "generation_logprobs": torch.tensor([0.0]),
+                    "is_invalid_tool_call": False,
+                    "has_malformed_thinking": False,
+                }
+                return {
+                    "message_log": [user_message, assistant_message],
+                    "input_message_log": [user_message],
+                    "full_result": nemo_gym_result,
+                }
+
             input_messages = nemo_gym_result["responses_create_params"]["input"]
             prompt_token_ids = tokenizer.apply_chat_template(
                 input_messages, tokenize=True
