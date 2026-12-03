@@ -1450,6 +1450,10 @@ def run_async_nemo_gym_rollout(
                 # swe_agents) report their own `mask_sample` signal for failure modes
                 # length-based truncation can't see.
                 "mask_sample": bool(r["full_result"].get("mask_sample")),
+                # [CUSTOM-ENV-MASK-SAMPLE 2026-12-03] Same prompt length later stored in
+                # `final_batch["length"]`, kept here too so the mean-prompt-length metric
+                # below can exclude masked placeholders without touching that field.
+                "prompt_length": len(r["input_message_log"][0]["token_ids"]),
             }
             for r in results
         ]
@@ -1489,6 +1493,31 @@ def run_async_nemo_gym_rollout(
             # for hitting the token-length cap.
             "env_masked_rate": sum(m["mask_sample"] for m in all_sample_metrics)
             / batch_size,
+            # [CUSTOM-ENV-MASK-SAMPLE 2026-12-03] `final_batch["length"]` (used elsewhere,
+            # e.g. sequence packing/padding) holds the real per-sample prompt length,
+            # including the 1-token placeholder for env_masked rows -- that's correct for
+            # those other consumers. The `mean_prompt_length` *metric* is different: it's
+            # meant to report real prompt-length stats, so it must exclude env_masked rows.
+            # This overrides the generic `mean_prompt_length` computed downstream from
+            # `repeated_batch["length"]` (grpo.py/grpo_sync.py/ppo.py/distillation.py),
+            # since rollout_metrics is merged into `metrics` after that computation there.
+            "mean_prompt_length": (
+                sum(
+                    m["prompt_length"]
+                    for m in all_sample_metrics
+                    if not m["mask_sample"]
+                )
+                / unmasked_count
+                if (
+                    unmasked_count := sum(
+                        1 for m in all_sample_metrics if not m["mask_sample"]
+                    )
+                )
+                > 0
+                # Degenerate case: every sample in the batch was env_masked. Fall back to
+                # the (polluted) full-batch mean rather than dividing by zero.
+                else sum(m["prompt_length"] for m in all_sample_metrics) / batch_size
+            ),
             # TODO enable this metric. We don't have a clear handle on which tokens are user or tool role.
             # We would probably need to re-tokenize the messages post-hoc to kind of figure this out.
             # "mean_env_tokens_per_sample": sum(
