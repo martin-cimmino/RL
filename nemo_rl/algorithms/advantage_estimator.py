@@ -65,15 +65,26 @@ class GRPOAdvantageEstimator:
             rewards: Tensor of shape [batch_size] containing reward for each sample.
             mask: Response token mask of shape [batch_size, seq_len], 1 for valid response tokens, 0 for padding.
                   Used only for expanding advantages to token-level shape.
-            **kwargs: Additional arguments (unused).
+            **kwargs: May include `repeated_batch` (the full rollout batch dict); reads its
+                `env_masked` field if present (audit item #22).
 
         Returns:
             Advantages tensor of shape [batch_size, seq_len].
         """
+        # [CUSTOM-ENV-MASK-SAMPLE 2026-12-01] Exclude environment-masked samples from
+        # the group baseline/std, not just from the loss.
+        # `.get(...)`: repeated_batch may not contain this field(native async rollout
+        # path, which has no concept of environment-signaled masking) -- falls back to the
+        # previous "every sample counts" behavior for that path.
+        repeated_batch = kwargs.get("repeated_batch")
+        env_masked = repeated_batch.get("env_masked") if repeated_batch is not None else None
+        valid_mask = (
+            (~env_masked).float() if env_masked is not None else torch.ones_like(rewards)
+        )
         baseline, std = calculate_baseline_and_std_per_prompt(
             prompt_ids,
             rewards,
-            torch.ones_like(rewards),
+            valid_mask,
             leave_one_out_baseline=self.use_leave_one_out_baseline,
         )
         advantages = (rewards - baseline).unsqueeze(-1)

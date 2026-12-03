@@ -1446,6 +1446,14 @@ def run_async_nemo_gym_rollout(
                 "turn_count": sum(1 for m in r["message_log"] if m["role"] == "user"),
                 "hit_max_tokens": sum(len(m["token_ids"]) for m in r["message_log"])
                 == max_total_tokens_per_sample,
+                # [CUSTOM-ENV-MASK-SAMPLE 2026-12-01] Some NeMo-Gym environments (e.g.
+                # swe_agents) report their own `mask_sample` signal for failure modes
+                # length-based truncation can't see.
+                "mask_sample": bool(r["full_result"].get("mask_sample")),
+                # [CUSTOM-ENV-MASK-SAMPLE 2026-12-03] Same prompt length later stored in
+                # `final_batch["length"]`, kept here too so the mean-prompt-length metric
+                # below can exclude masked placeholders without touching that field.
+                "prompt_length": len(r["input_message_log"][0]["token_ids"]),
             }
             for r in results
         ]
@@ -1480,6 +1488,36 @@ def run_async_nemo_gym_rollout(
             / batch_size,
             "truncation_rate": sum(m["hit_max_tokens"] for m in all_sample_metrics)
             / batch_size,
+            # [CUSTOM-ENV-MASK-SAMPLE 2026-12-01] Separate from truncation_rate: this counts
+            # samples excluded from the loss/baseline for an environment-reported failure, not
+            # for hitting the token-length cap.
+            "env_masked_rate": sum(m["mask_sample"] for m in all_sample_metrics)
+            / batch_size,
+            # [CUSTOM-ENV-MASK-SAMPLE 2026-12-03] `final_batch["length"]` (used elsewhere,
+            # e.g. sequence packing/padding) holds the real per-sample prompt length,
+            # including the 1-token placeholder for env_masked rows -- that's correct for
+            # those other consumers. The `mean_prompt_length` *metric* is different: it's
+            # meant to report real prompt-length stats, so it must exclude env_masked rows.
+            # This overrides the generic `mean_prompt_length` computed downstream from
+            # `repeated_batch["length"]` (grpo.py/grpo_sync.py/ppo.py/distillation.py),
+            # since rollout_metrics is merged into `metrics` after that computation there.
+            "mean_prompt_length": (
+                sum(
+                    m["prompt_length"]
+                    for m in all_sample_metrics
+                    if not m["mask_sample"]
+                )
+                / unmasked_count
+                if (
+                    unmasked_count := sum(
+                        1 for m in all_sample_metrics if not m["mask_sample"]
+                    )
+                )
+                > 0
+                # Degenerate case: every sample in the batch was env_masked. Fall back to
+                # the (polluted) full-batch mean rather than dividing by zero.
+                else sum(m["prompt_length"] for m in all_sample_metrics) / batch_size
+            ),
             # TODO enable this metric. We don't have a clear handle on which tokens are user or tool role.
             # We would probably need to re-tokenize the messages post-hoc to kind of figure this out.
             # "mean_env_tokens_per_sample": sum(
@@ -1540,6 +1578,15 @@ def run_async_nemo_gym_rollout(
     )
     input_ids = batched_flat["token_ids"]
 
+    # [CUSTOM-ENV-MASK-SAMPLE 2026-12-01] audit item #22: a sample the environment itself
+    # flagged unrecoverable must be excluded from the loss unconditionally. Unlike length-truncated samples, this can't be made conditional on overlong_filtering / 
+    # overlong_repetition.
+    env_masked = torch.tensor(
+        [m["mask_sample"] for m in all_sample_metrics], dtype=torch.bool
+    )
+    loss_multiplier = input_batch["loss_multiplier"].clone()
+    loss_multiplier[env_masked] = 0.0
+
     final_batch = BatchedDataDict[DatumSpec](
         {
             "agent_ref": [r["agent_ref"] for r in results],
@@ -1548,7 +1595,7 @@ def run_async_nemo_gym_rollout(
             "length": torch.tensor(
                 [len(r["input_message_log"][0]["token_ids"]) for r in results]
             ),
-            "loss_multiplier": input_batch["loss_multiplier"],
+            "loss_multiplier": loss_multiplier,
             # Unnecessary parts of the DatumSpec unused by the GRPO algorithm
             # extra_env_info: dict[str, Any]
             # idx: int
@@ -1560,6 +1607,7 @@ def run_async_nemo_gym_rollout(
             "truncated": torch.tensor(
                 [m["hit_max_tokens"] for m in all_sample_metrics], dtype=torch.bool
             ),
+            "env_masked": env_masked,
         }
     )
 

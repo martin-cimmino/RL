@@ -1521,9 +1521,32 @@ class AsyncTrajectoryCollector:
                 }
 
                 # Use exponential backoff when buffer is full
+                #
+                # [CUSTOM-BUFFER-PUSH-RUNNING-RACE-FIX 2026-12-01] This loop used to be
+                # gated on `while self.running:`. `self.running` only tracks whether
+                # `_collection_loop`'s *dataloader-fetch* loop is still pulling new
+                # batches -- it flips False the instant the dataloader is exhausted
+                # (end of epoch/dataset), which races far ahead of any already-dispatched
+                # worker thread's actual rollout (can take 15+ minutes for SWE tasks).
+                # A worker that finished its rollout *after* that flip silently skipped
+                # this entire loop body (condition already false) -- no success print, no
+                # exception, straight to `finally` -- discarding a fully-collected,
+                # already-expensive trajectory with zero evidence in the logs. Confirmed
+                # directly: job 65797997 (4-node fixes-validation run, 14-row dataset
+                # exactly matching num_prompts_per_step with max_num_epochs=1) showed
+                # self.running flip to False within the first second of collection,
+                # while all 14 workers were still mid-rollout, and 0/14 ever reached the
+                # buffer -- "14 workers completed, 0 buffered" with only 2 of those
+                # explained by a real exception. Nothing outside this class ever sets
+                # `self.running`; its only False-transition is this natural dataloader
+                # exhaustion (or an exception in `_collection_loop`, itself independently
+                # fatal). There is no legitimate reason to abandon a trajectory that has
+                # already been fully collected, so retry unconditionally until buffered;
+                # a genuinely dead/unreachable replay_buffer actor still surfaces via the
+                # existing `except Exception as e` below, unchanged from before.
                 try:
                     backoff_delay = 0.01
-                    while self.running:
+                    while True:
                         status = ray.get(
                             self.replay_buffer.add.remote(
                                 trajectory_group,

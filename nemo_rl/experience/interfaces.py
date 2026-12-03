@@ -26,6 +26,11 @@ class Completion:
     env_extras: Optional[dict[str, Any]]
     truncated: bool
     reward: float
+    # [CUSTOM-ENV-MASK-SAMPLE 2026-12-01] Environment-reported unrecoverable failure. 
+    # Decoupled from `truncated` since, unlike length-truncation, this must unconditionally 
+    # exclude the sample from both the loss and the GRPO baseline. Defaults to False for
+    # rollout paths with no such concept (e.g. AsyncRolloutImpl's native async path).
+    env_masked: bool = False
 
 
 @dataclass

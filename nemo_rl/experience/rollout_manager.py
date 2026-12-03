@@ -512,12 +512,17 @@ class AsyncNemoGymRolloutImpl:
         truncated = (
             sum(len(m["token_ids"]) for m in result["message_log"]) == self._max_seq_len
         )
+        # [CUSTOM-ENV-MASK-SAMPLE 2026-12-01] Some NeMo-Gym environments (e.g. swe_agents)
+        # report their own `mask_sample` signal for failure modes length-based `truncated`
+        # can't see.
+        env_masked = bool(result["full_result"].get("mask_sample"))
 
         return Completion(
             message_log=result["message_log"],
             env_extras=result["full_result"],
             truncated=truncated,
             reward=float(result["full_result"]["reward"]),
+            env_masked=env_masked,
         )
 
     def _compute_rollout_metrics(
