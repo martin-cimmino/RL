@@ -1916,6 +1916,11 @@ def grpo_train(
                         _log_rollouts(
                             repeated_batch["message_log"],
                             rewards,
+                            verifier=(
+                                repeated_batch["verifier_evidence"]
+                                if "verifier_evidence" in repeated_batch
+                                else None
+                            ),
                             tokenizer=tokenizer,
                             num_print=master_config["logger"].get(
                                 "num_val_samples_to_print", 3
@@ -2590,6 +2595,7 @@ def validate(
         total_rewards = []
         total_lengths = []
         all_message_logs = []  # Collect all message logs
+        all_verifier_evidence = []  # [CUSTOM] per-sample verifier evidence for the dump
 
         max_batches = (
             master_config["grpo"]["max_val_samples"]
@@ -2674,6 +2680,11 @@ def validate(
                 to_env.append(_decoded)
 
             all_message_logs.extend(to_env)
+            all_verifier_evidence.extend(
+                val_batch["verifier_evidence"]
+                if "verifier_evidence" in val_batch
+                else [None] * len(to_env)
+            )
 
         # Calculate validation metrics
         num_samples = len(total_rewards)
@@ -2708,6 +2719,7 @@ def validate(
             _log_rollouts(
                 all_message_logs,
                 total_rewards,
+                verifier=all_verifier_evidence,
                 tokenizer=None,  # already decoded inline
                 num_print=master_config["logger"]["num_val_samples_to_print"],
                 step=step,
@@ -3416,6 +3428,11 @@ def async_grpo_train(
                         _log_rollouts(
                             repeated_batch["message_log"],
                             rewards,
+                            verifier=(
+                                repeated_batch["verifier_evidence"]
+                                if "verifier_evidence" in repeated_batch
+                                else None
+                            ),
                             tokenizer=tokenizer,
                             num_print=master_config["logger"].get(
                                 "num_val_samples_to_print", 3

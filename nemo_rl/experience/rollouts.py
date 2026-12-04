@@ -1053,6 +1053,47 @@ def run_async_multi_turn_rollout(
     return asyncio.run(_async_rollout_implementation())
 
 
+
+# [CUSTOM] Verifier evidence for the rollout dumps. The Gym verify response echoes the whole
+# request (prompt, unit tests, model response), so keep only the verifier's own fields,
+# with long strings and lists cut, plus the dataset row index.
+_EVIDENCE_DROP_KEYS = frozenset({"response", "responses_create_params", "verifier_metadata"})
+
+
+def _compact_evidence(value: Any, max_chars: int, max_items: int, depth: int = 0) -> Any:
+    if isinstance(value, str):
+        return value if len(value) <= max_chars else value[:max_chars] + f"... [+{len(value) - max_chars} chars]"
+    if isinstance(value, (bool, int, float)) or value is None:
+        return value
+    if depth >= 4:
+        return _compact_evidence(str(value), max_chars, max_items, depth)
+    if isinstance(value, dict):
+        return {
+            str(k): _compact_evidence(v, max_chars, max_items, depth + 1)
+            for k, v in value.items()
+            if not (depth == 0 and k in _EVIDENCE_DROP_KEYS)
+        }
+    if isinstance(value, (list, tuple)):
+        out = [_compact_evidence(v, max_chars, max_items, depth + 1) for v in value[:max_items]]
+        if len(value) > max_items:
+            out.append(f"... [+{len(value) - max_items} items]")
+        return out
+    return _compact_evidence(str(value), max_chars, max_items, depth)
+
+
+def compact_verifier_result(
+    full_result: dict, idx: Any = None, max_chars: int = 2000, max_items: int = 64
+) -> dict:
+    """Small JSON-safe summary of a Gym verify response for the rollout dumps."""
+    ev = _compact_evidence(full_result or {}, max_chars, max_items)
+    if idx is not None:
+        try:
+            ev["idx"] = int(idx.item() if hasattr(idx, "item") else idx)
+        except (TypeError, ValueError):
+            ev["idx"] = str(idx)
+    return ev
+
+
 def _tensorize_by_key(message_logs: list, key: str):
     if not message_logs or key not in message_logs[0]:
         return
@@ -1319,6 +1360,15 @@ def run_async_nemo_gym_rollout(
         {
             "agent_ref": [r["agent_ref"] for r in results],
             "message_log": [r["message_log"] for r in results],
+            # [CUSTOM] Per-sample verifier evidence (reward, result codes, first failing test,
+            # dataset row idx) for the rollout jsonl dumps; see compact_verifier_result.
+            "verifier_evidence": [
+                compact_verifier_result(
+                    r["full_result"],
+                    idx=(input_batch["idx"][i] if "idx" in input_batch else None),
+                )
+                for i, r in enumerate(results)
+            ],
             # [CUSTOM] Carry the real pre-rollout prompt through to grpo.py's advantage
             # calculation (both the sync and async/replay-buffer call sites -- this
             # BatchedDataDict is what ends up stored in the replay buffer for the async

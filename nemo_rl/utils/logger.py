@@ -1568,8 +1568,10 @@ def get_next_experiment_dir(base_log_dir: str) -> str:
 # Other env vars:
 #   NRL_ROLLOUT_DUMP_DIR : base dir; files -> <dir>/<tag>/rollouts_<tag>_step<NNN>.jsonl
 #   NRL_ROLLOUT_DUMP_MAX : optional cap on samples written per file (default: all)
+#   verifier=[dict|None per sample] adds "verifier" (compact Gym verify response) and "idx"
+#   (dataset row index) to each dumped row; the NeMo-Gym path passes batch["verifier_evidence"].
 # ============================================================================
-def log_rollouts(message_logs, rewards, tokenizer=None, num_print=3, step=0, tag="train"):
+def log_rollouts(message_logs, rewards, tokenizer=None, num_print=3, step=0, tag="train", verifier=None):
     import os as _os, json as _json
     if _os.environ.get("NRL_ROLLOUT_LOG_MODE", "custom").lower() == "wandb":
         return  # use wandb tables only; nothing to do here
@@ -1605,8 +1607,14 @@ def log_rollouts(message_logs, rewards, tokenizer=None, num_print=3, step=0, tag
             _role = _m.get("role", "") if isinstance(_m, dict) else ""
             _text, _ntok = _decode(_m)
             _msgs.append({"role": _role, "content": _text, "num_tokens": _ntok})
-        rows.append({"step": int(step), "tag": tag, "sample_index": _i,
-                     "reward": float(_r), "messages": _msgs})
+        _row = {"step": int(step), "tag": tag, "sample_index": _i,
+                "reward": float(_r), "messages": _msgs}
+        # [CUSTOM] verifier evidence (compact Gym verify response + dataset row idx), if given
+        if verifier is not None and _i < len(verifier) and verifier[_i] is not None:
+            _row["verifier"] = verifier[_i]
+            if isinstance(verifier[_i], dict) and "idx" in verifier[_i]:
+                _row["idx"] = verifier[_i]["idx"]
+        rows.append(_row)
 
     _dump_dir = _os.environ.get("NRL_ROLLOUT_DUMP_DIR")
     if _dump_dir:
