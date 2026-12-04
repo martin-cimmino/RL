@@ -22,6 +22,7 @@ from nemo_rl.models.generation.vllm.utils import (
     aggregate_spec_decode_counters,
     compute_spec_decode_metrics,
     format_prompt_for_vllm_generation,
+    resolve_request_top_k,
 )
 
 
@@ -181,3 +182,17 @@ def test_compute_spec_decode_metrics():
     assert math.isclose(metrics["vllm/spec_acceptance_length"], 3.4, rel_tol=1e-6)
     # acceptance_rate = accepted / draft_tokens = 240 / 300 = 0.8
     assert math.isclose(metrics["vllm/spec_acceptance_rate"], 0.8, rel_tol=1e-6)
+
+
+def test_resolve_request_top_k_uses_config():
+    # OpenAI clients (Gym) leave top_k unset: the server samples with the config's top_k.
+    assert resolve_request_top_k(None, 20) == 20
+    assert resolve_request_top_k(-1, 20) == 20
+    assert resolve_request_top_k(20, 20) == 20
+    # No top-k in the config keeps the old behaviour.
+    assert resolve_request_top_k(None, None) == -1
+    assert resolve_request_top_k(-1, -1) == -1
+    with pytest.raises(AssertionError):
+        resolve_request_top_k(50, 20)
+    with pytest.raises(AssertionError):
+        resolve_request_top_k(20, None)

@@ -21,6 +21,8 @@ from nemo_rl.algorithms.reward_functions import (
     RewardShapingConfig,
     apply_degeneration_penalty,
     apply_reward_shaping,
+    apply_truncated_reward,
+    first_low_logprob_burst_end,
     max_low_logprob_tokens_in_window,
 )
 from nemo_rl.data.interfaces import DatumSpec
@@ -469,6 +471,49 @@ def test_degeneration_penalty_caps_a_rewarded_salad_response():
     assert torch.allclose(result["total_reward"], torch.tensor([-0.5]))
 
 
+def test_first_low_logprob_burst_end():
+    lp = torch.full((1000,), -0.5)
+    lp[::150] = -11.0  # background: never 20 in a 100-token window
+    lp[500:530] = -12.0
+    # the trailing window reaches 20 low tokens at the 20th burst token (one
+    # background token at 450 is inside the window, so the 19th burst token)
+    assert first_low_logprob_burst_end(lp, -10.0, 100, 20) == 518
+    assert first_low_logprob_burst_end(lp[:400], -10.0, 100, 20) == -1
+
+
+def test_degeneration_penalty_sets_earliest_onset():
+    batch = create_mock_batch_with_responses(
+        num_samples=3, response_lengths=[1000, 1000, 1000], initial_rewards=[1.0, 1.0, 0.0]
+    )
+    healthy = torch.full((1000,), -0.5)
+    salad = healthy.clone()
+    salad[600:700] = -12.0
+    _with_generation_logprobs(batch, [healthy, salad, salad])
+    # sample 2 already has an earlier pattern-rule onset, which is kept
+    batch["salad_onset"] = torch.tensor([-1, -1, 300])
+    result = apply_degeneration_penalty(batch, _degeneration_cfg(set_onset=True))
+    assert result["salad_onset"].tolist() == [-1, 619, 300]
+    assert torch.allclose(result["total_reward"], torch.tensor([1.0, -1.0, -1.0]))
+
+
+def test_degeneration_penalty_creates_onset_field():
+    batch = create_mock_batch_with_responses(
+        num_samples=2, response_lengths=[300, 300], initial_rewards=[1.0, 1.0]
+    )
+    lp = torch.full((300,), -0.5)
+    burst = lp.clone()
+    burst[100:150] = -15.0
+    _with_generation_logprobs(batch, [lp, burst])
+    result = apply_degeneration_penalty(batch, _degeneration_cfg(set_onset=True))
+    assert result["salad_onset"].tolist() == [-1, 119]
+    # without set_onset the field is left alone
+    batch2 = create_mock_batch_with_responses(
+        num_samples=1, response_lengths=[300], initial_rewards=[1.0]
+    )
+    _with_generation_logprobs(batch2, [burst])
+    assert "salad_onset" not in apply_degeneration_penalty(batch2, _degeneration_cfg())
+
+
 def test_degeneration_penalty_disabled_is_a_no_op():
     batch = create_mock_batch_with_responses(
         num_samples=1, response_lengths=[300], initial_rewards=[1.0]
@@ -488,3 +533,28 @@ def test_degeneration_penalty_requires_generation_logprobs():
             message.pop("generation_logprobs", None)
     with pytest.raises(AssertionError, match="generation_logprobs"):
         apply_degeneration_penalty(batch, _degeneration_cfg())
+
+
+
+def test_truncated_reward():
+    """[CUSTOM] apply_truncated_reward replaces the reward of truncated samples only."""
+    batch = create_mock_batch_with_responses(
+        num_samples=4,
+        response_lengths=[10, 20, 30, 40],
+        initial_rewards=[1.0, 0.0, 0.0, 1.0],
+    )
+    batch["truncated"] = torch.tensor([False, False, True, True])
+    result = apply_truncated_reward(batch, -0.5)
+    assert torch.allclose(
+        result["total_reward"], torch.tensor([1.0, 0.0, -0.5, -0.5])
+    )
+
+
+def test_truncated_reward_none_truncated():
+    """[CUSTOM] With no truncated samples, rewards are unchanged (list input too)."""
+    batch = create_mock_batch_with_responses(
+        num_samples=2, response_lengths=[10, 20], initial_rewards=[1.0, 0.0]
+    )
+    batch["truncated"] = [False, False]
+    result = apply_truncated_reward(batch, -0.5)
+    assert torch.allclose(result["total_reward"], torch.tensor([1.0, 0.0]))

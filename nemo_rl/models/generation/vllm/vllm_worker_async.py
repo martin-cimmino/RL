@@ -35,8 +35,8 @@ from nemo_rl.distributed.worker_group_utils import \
 from nemo_rl.models.generation.interfaces import (GenerationDatumSpec,
                                                   GenerationOutputSpec,
                                                   verify_right_padding)
-from nemo_rl.models.generation.vllm.utils import \
-    format_prompt_for_vllm_generation
+from nemo_rl.models.generation.vllm.utils import (
+    format_prompt_for_vllm_generation, resolve_request_top_k)
 from nemo_rl.models.generation.vllm.vllm_worker import BaseVllmGenerationWorker
 
 
@@ -315,6 +315,15 @@ class VllmAsyncGenerationWorker(BaseVllmGenerationWorker):
         self.num_pending_samples: list[int] = []
         self.kv_cache_usage_perc: list[float] = []
         self.generation_tokens: list[int] = []
+        # [CUSTOM 2026-11-20] cumulative counters for KV-thrash diagnosis (max_num_seqs A/B)
+        self._extra_counter_names = {
+            "vllm:num_preemptions": "num_preemptions",
+            "vllm:prompt_tokens": "prompt_tokens",
+            "vllm:prompt_tokens_recomputed": "prompt_tokens_recomputed",
+        }
+        self.extra_counters: dict[str, list[float]] = {
+            v: [] for v in self._extra_counter_names.values()
+        }
 
         def _logger_loop():
             # Delay a little to let engine settle
@@ -336,6 +345,10 @@ class VllmAsyncGenerationWorker(BaseVllmGenerationWorker):
                             elif isinstance(m, Counter):
                                 if m.name == "vllm:generation_tokens":
                                     self.generation_tokens.append(int(m.value))
+                                elif m.name in self._extra_counter_names:
+                                    self.extra_counters[
+                                        self._extra_counter_names[m.name]
+                                    ].append(float(m.value))
                 except Exception:
                     print(
                         "⚠️[vLLM Metric Logger] Exception in vLLM metrics logger",
@@ -365,6 +378,8 @@ class VllmAsyncGenerationWorker(BaseVllmGenerationWorker):
                 "kv_cache_usage_perc": copy.deepcopy(self.kv_cache_usage_perc),
                 "generation_tokens": copy.deepcopy(self.generation_tokens),
             }
+            for k, v in self.extra_counters.items():
+                metric[k] = copy.deepcopy(v)
         return metric
 
     def clear_vllm_logger_metrics(self) -> None:
@@ -376,6 +391,8 @@ class VllmAsyncGenerationWorker(BaseVllmGenerationWorker):
             self.num_pending_samples = []
             self.kv_cache_usage_perc = []
             self.generation_tokens = []
+            for k in self.extra_counters:
+                self.extra_counters[k] = []
 
     async def post_init_async(self):
         self.vllm_device_ids = await self.report_device_id_async()
@@ -405,6 +422,9 @@ class VllmAsyncGenerationWorker(BaseVllmGenerationWorker):
         from vllm.entrypoints.serve.tokenize.serving import \
             OpenAIServingTokenization
         from vllm.tool_parsers.abstract_tool_parser import ToolParserManager
+        # [CUSTOM 2026-11-19] cancel the engine request when the HTTP client disconnects
+        # (as vLLM's own api_router does); see create_chat_completion below.
+        from vllm.entrypoints.utils import with_cancellation
         from vllm.v1.engine.async_llm import logger as vllm_async_llm_logger
 
         maybe_tool_parser_plugin = self.cfg["vllm_cfg"].get("tool_parser_plugin")
@@ -617,15 +637,19 @@ class VllmAsyncGenerationWorker(BaseVllmGenerationWorker):
 
         # The create_chat_completion and tokenize methods are taken from vllm/entrypoints/openai/api_server.py
         @app.post("/v1/chat/completions")
+        # [CUSTOM 2026-11-19] Without this, a request whose client timed out (Gym's aiohttp
+        # total timeout) kept generating in vLLM while Gym retried it, so every timeout
+        # added a duplicate 64k generation (code+IF smoke 64872639: 60+ timeouts).
+        @with_cancellation
         async def create_chat_completion(
             request: NeMoRLChatCompletionRequest, raw_request: Request
         ):
             # This needs to match the behavior in nemo_rl/models/generation/vllm/vllm_worker.py::BaseVllmGenerationWorker::_build_sampling_params
-            # Right now we explicitly assert set this to -1.
-            assert request.top_k in (None, -1), (
-                f"Top k sampling parameter must be unset, empty, or -1. Got `{request.top_k}`"
+            # [CUSTOM 2026-12-04] Sample with the config's top_k (was: forced -1), so the
+            # Gym rollouts match the training worker's top-k logprob filtering.
+            request.top_k = resolve_request_top_k(
+                request.top_k, generation_config["top_k"]
             )
-            request.top_k = -1
 
             # The request sampling params need to exactly match those as are set in NeMo RL.
             # If they do not match, the inference will be off policy and destroy training stability.

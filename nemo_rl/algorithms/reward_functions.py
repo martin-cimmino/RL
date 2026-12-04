@@ -71,6 +71,9 @@ class DegenerationPenaltyConfig(TypedDict):
     min_low_logprob_tokens: int
     # Reward a flagged response is capped at (e.g. -1.0).
     penalty_reward: float
+    # Store the burst onset in "salad_onset" so the loss is masked after it
+    # (grpo.salad_penalty.mask_after_tokens; salad_penalty must be enabled).
+    set_onset: NotRequired[bool]
 
 
 def apply_reward_shaping(
@@ -217,6 +220,61 @@ def max_low_logprob_tokens_in_window(
     return int((csum[window_tokens:] - csum[:-window_tokens]).max())
 
 
+def first_low_logprob_burst_end(
+    generation_logprobs: torch.Tensor,
+    logprob_threshold: float,
+    window_tokens: int,
+    min_low_logprob_tokens: int,
+) -> int:
+    """[CUSTOM] First token index at which the trailing `window_tokens` window holds
+    `min_low_logprob_tokens` tokens below `logprob_threshold`, or -1.
+
+    This is where the burst first reaches the flag count, so it lies inside the
+    degenerate stretch (salad holds ~1 low token every 30-70 tokens, coherent text
+    under 1 per 100): the switch into salad is at most ~one window before it.
+    """
+    low = (generation_logprobs.float() < logprob_threshold).to(torch.int64)
+    csum = torch.cat([low.new_zeros(1), low.cumsum(0)])
+    idx = torch.arange(len(low))
+    trailing = csum[idx + 1] - csum[(idx + 1 - window_tokens).clamp(min=0)]
+    hits = torch.nonzero(trailing >= min_low_logprob_tokens).flatten()
+    return int(hits[0]) if len(hits) else -1
+
+
+def apply_truncated_reward(
+    batch: BatchedDataDict, truncated_reward: float
+) -> BatchedDataDict:
+    """[CUSTOM] Set the reward of every truncated response to `truncated_reward`.
+
+    A truncated response (one that hit the generation cap) almost never carries a
+    gradable answer, so its verifier reward is 0 -- the same as a short wrong
+    answer -- and a group holding only wrong and truncated answers has zero
+    variance and no gradient. A negative value (e.g. -0.5) ranks truncation below
+    a wrong answer. Unlike reward_shaping's stop_properly_penalty_coef, which
+    scales the reward and so cannot move a 0, this replaces it.
+    """
+    rewards = batch["total_reward"]
+    truncated = batch.get("truncated")
+    assert truncated is not None, "truncated field not found in batch"
+    if isinstance(truncated, list):
+        truncated = torch.tensor(truncated, dtype=torch.bool, device=rewards.device)
+    else:
+        truncated = truncated.to(device=rewards.device, dtype=torch.bool)
+    num_truncated = int(truncated.sum().item())
+    if num_truncated > 0:
+        original_mean = rewards[truncated].mean().item()
+        batch["total_reward"] = torch.where(
+            truncated, torch.full_like(rewards, truncated_reward), rewards
+        )
+        print(
+            f"[INFO] truncated reward: {num_truncated}/{len(truncated)} samples "
+            f"truncated, original_reward_mean={original_mean:.4f}, set to "
+            f"{truncated_reward}",
+            flush=True,
+        )
+    return batch
+
+
 def apply_degeneration_penalty(
     batch: BatchedDataDict, cfg: DegenerationPenaltyConfig
 ) -> BatchedDataDict:
@@ -225,6 +283,11 @@ def apply_degeneration_penalty(
     Needs the generators' per-token logprobs ("generation_logprobs") on the
     assistant messages, which both the vLLM and the NeMo-Gym rollouts provide.
     See DegenerationPenaltyConfig for the detection rule.
+
+    With cfg["set_onset"], a flagged sample's "salad_onset" (generated-token index,
+    -1 when unset; created if missing) becomes the earlier of its current value and
+    first_low_logprob_burst_end, so grpo.salad_penalty.mask_after_tokens masks the
+    loss after it as for pattern-detected salad (needs salad_penalty enabled).
     """
     if not cfg["enabled"]:
         return batch
@@ -233,6 +296,8 @@ def apply_degeneration_penalty(
         "The number of messages in the batch must match the number of rewards"
     )
     flagged = torch.zeros_like(rewards, dtype=torch.bool)
+    set_onset = cfg.get("set_onset", False)
+    onsets = torch.full((len(rewards),), -1, dtype=torch.int64)
     for i, message_log in enumerate(batch["message_log"]):
         logprobs = [
             m["generation_logprobs"]
@@ -240,12 +305,26 @@ def apply_degeneration_penalty(
             if m["role"] == "assistant" and "generation_logprobs" in m
         ]
         assert logprobs, "Assistant generation_logprobs not found during degeneration check"
+        lp = torch.cat([torch.as_tensor(x).flatten() for x in logprobs])
         worst = max_low_logprob_tokens_in_window(
-            torch.cat([torch.as_tensor(lp).flatten() for lp in logprobs]),
-            cfg["logprob_threshold"],
-            cfg["window_tokens"],
+            lp, cfg["logprob_threshold"], cfg["window_tokens"]
         )
         flagged[i] = worst >= cfg["min_low_logprob_tokens"]
+        if set_onset and flagged[i]:
+            onsets[i] = first_low_logprob_burst_end(
+                lp,
+                cfg["logprob_threshold"],
+                cfg["window_tokens"],
+                cfg["min_low_logprob_tokens"],
+            )
+    if set_onset:
+        current = batch.get("salad_onset")
+        if current is None:
+            current = torch.full((len(rewards),), -1, dtype=torch.int64)
+        current = torch.as_tensor(current, dtype=torch.int64).clone()
+        earlier = (onsets >= 0) & ((current < 0) | (onsets < current))
+        current[earlier] = onsets[earlier]
+        batch["salad_onset"] = current
     if flagged.any():
         penalty = torch.full_like(rewards, cfg["penalty_reward"])
         batch["total_reward"] = torch.where(
@@ -253,7 +332,8 @@ def apply_degeneration_penalty(
         )
         print(
             f"[INFO] degeneration penalty: {int(flagged.sum())}/{len(rewards)} responses flagged, "
-            f"original rewards {[round(float(r), 3) for r in rewards[flagged]]}",
+            f"original rewards {[round(float(r), 3) for r in rewards[flagged]]}"
+            + (f", onsets {onsets[flagged.cpu()].tolist()}" if set_onset else ""),
             flush=True,
         )
     return batch

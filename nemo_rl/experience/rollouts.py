@@ -1143,10 +1143,10 @@ def run_async_nemo_gym_rollout(
     assert not generation_config["stop_token_ids"], (
         "Stop strings is not supported in the generation config in NeMo-Gym path!"
     )
-    # Top k is not OpenAI compatible, so NeMo-Gym does not guarantee support over it.
-    assert not generation_config["top_k"], (
-        "Top k is not supported in the generation config in NeMo-Gym path!"
-    )
+    # Top k is not OpenAI compatible, so NeMo-Gym does not send it.
+    # [CUSTOM 2026-12-04] Not asserted any more: the policy's HTTP server samples every
+    # request with generation_config["top_k"] (vllm.utils.resolve_request_top_k), and the
+    # training worker filters logprobs with the same value, so Gym rollouts stay on-policy.
 
     timer = Timer()
     timer_prefix = "timing/rollout"

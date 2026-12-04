@@ -183,3 +183,28 @@ def compute_spec_decode_metrics(
                 )
 
     return spec_metrics
+
+
+def resolve_request_top_k(request_top_k: Optional[int], config_top_k: Optional[int]) -> int:
+    """[CUSTOM 2026-12-04] top_k for an OpenAI-server request, taken from the training config.
+
+    The HTTP server used by NeMo-Gym rollouts used to force top_k=-1, so a configured
+    policy.generation.top_k only applied to the non-HTTP generate path while the training
+    worker filtered logprobs with it (off-policy). The server now samples with the config's
+    top_k. OpenAI clients do not send top_k, so an unset or -1 request means "use the
+    config"; any other value must equal the config's, like temperature and top_p.
+
+    Args:
+        request_top_k: top_k on the incoming request (None when the client did not set it).
+        config_top_k: policy.generation.top_k (None or -1 = no top-k filtering).
+
+    Returns:
+        The top_k to sample with (-1 = disabled).
+    """
+    target = -1 if config_top_k is None else int(config_top_k)
+    if request_top_k in (None, -1, target):
+        return target
+    raise AssertionError(
+        f"Request top_k ({request_top_k}) must be unset, -1 or match the training generation "
+        f"config's top_k ({config_top_k}). This server only accepts on-policy sampling params."
+    )

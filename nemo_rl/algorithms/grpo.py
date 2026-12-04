@@ -42,6 +42,12 @@ from nemo_rl.algorithms.reward_functions import (
     RewardShapingConfig,
     apply_degeneration_penalty,
     apply_reward_shaping,
+    apply_truncated_reward,
+)
+from nemo_rl.algorithms.salad import (
+    SaladPenaltyConfig,
+    mask_salad_tokens,
+    salad_kept_length,
 )
 from nemo_rl.algorithms.utils import (
     calculate_baseline_and_std_per_prompt,
@@ -174,7 +180,11 @@ class OverlongRepetitionConfig(TypedDict):
             detector (arms C5, C6), while nearly every truncated rollout was degenerate.
         token_budget: A kept rollout weighs as much as this many tokens (loss
             multiplier token_budget / generated tokens), so one 32k-token rollout
-            cannot dominate a token-level loss.
+            cannot dominate a token-level loss. "adaptive" uses the mean generated
+            length of the batch's finished rollouts, so the weight follows the
+            response length as it drifts (a fixed budget falls behind it).
+        min_token_budget: Floor of the "adaptive" budget, so a batch of short
+            finished rollouts does not shrink the weight of truncated ones.
     """
 
     enabled: bool
@@ -183,7 +193,8 @@ class OverlongRepetitionConfig(TypedDict):
     max_distinct_ratio: NotRequired[float]
     max_mean_logprob: NotRequired[float]
     keep_all_truncated: NotRequired[bool]
-    token_budget: NotRequired[int]
+    token_budget: NotRequired[int | str]
+    min_token_budget: NotRequired[int]
 
 
 class GRPOConfig(TypedDict):
@@ -229,8 +240,15 @@ class GRPOConfig(TypedDict):
     # num_prompts_per_step * batch_multiplier
     batch_multiplier: NotRequired[float]
     reward_shaping: RewardShapingConfig
+    # [CUSTOM] Reward given to every truncated response (hit the generation cap),
+    # replacing the verifier's (e.g. -0.5); applied after reward_scaling and
+    # reward_shaping. None/absent keeps the verifier's reward (see apply_truncated_reward).
+    truncated_reward: NotRequired[float | None]
     # [CUSTOM] Reward cap for word-salad responses, applied after reward_shaping.
     degeneration_penalty: NotRequired[DegenerationPenaltyConfig]
+    # [CUSTOM] Digit-salad reward cap and loss mask (async GRPO only); see
+    # nemo_rl.algorithms.salad.
+    salad_penalty: NotRequired[SaladPenaltyConfig]
     reward_scaling: RewardScalingConfig
     # By default advantages are calculated on CPU. Setting this flag to true leverages GPU for their computation.
     calculate_advantages_on_gpu: NotRequired[bool]
@@ -1052,6 +1070,7 @@ def tail_mean_logprob(assistant_messages: list[dict], window: int) -> float:
 def apply_overlong_filtering(
     repeated_batch: BatchedDataDict[DatumSpec],
     repetition_cfg: Optional[OverlongRepetitionConfig] = None,
+    salad_cfg: Optional[SaladPenaltyConfig] = None,
 ) -> BatchedDataDict[DatumSpec]:
     """Zero the loss multiplier of truncated samples (DAPO overlong filtering).
 
@@ -1065,10 +1084,15 @@ def apply_overlong_filtering(
     out-of-domain prompts. Penalizing loops alone turned them into word salad
     (arm C5, steps 55+), which the n-gram ratio scores as perfectly diverse.
 
+    [CUSTOM] With `salad_cfg` enabled and a "salad_onset" field in the batch, a
+    digit-salad sample counts only the tokens that stay in the loss after
+    mask_salad_tokens (onset + mask_after_tokens), not its full length.
+
     Args:
         repeated_batch: Rollout batch with "loss_multiplier" and "truncated"
             (and "message_log" when `repetition_cfg` is enabled).
         repetition_cfg: Which truncated samples to keep; None filters all of them.
+        salad_cfg: Digit-salad config; its mask_after_tokens shortens flagged samples.
 
     Returns:
         The same batch with "loss_multiplier" replaced by the filtered copy.
@@ -1087,6 +1111,30 @@ def apply_overlong_filtering(
         max_logprob = repetition_cfg.get("max_mean_logprob")
         budget = repetition_cfg.get("token_budget", 4096)
         keep_all = repetition_cfg.get("keep_all_truncated", False)
+        onsets = repeated_batch.get("salad_onset")
+        mask_after = (
+            salad_cfg.get("mask_after_tokens", 512)
+            if salad_cfg is not None and salad_cfg["enabled"] and onsets is not None
+            else None
+        )
+
+        def num_generated(i: int) -> int:
+            return sum(
+                len(m["token_ids"])
+                for m in repeated_batch["message_log"][i]
+                if m["role"] == "assistant"
+            )
+
+        if budget == "adaptive":
+            finished = torch.nonzero(~truncated).flatten().tolist()
+            pool = finished or list(range(len(truncated)))
+            mean_finished = sum(num_generated(i) for i in pool) / max(1, len(pool))
+            budget = max(mean_finished, repetition_cfg.get("min_token_budget", 0))
+            print(
+                f"  overlong filtering: adaptive token budget {budget:.0f} "
+                f"(mean of {len(finished)} finished rollouts {mean_finished:.0f})",
+                flush=True,
+            )
         loops = salads = others = 0
         for i in torch.nonzero(truncated).flatten().tolist():
             assistant = [
@@ -1095,6 +1143,11 @@ def apply_overlong_filtering(
             generated = [t for m in assistant for t in m["token_ids"].tolist()]
             if not generated:
                 continue
+            kept_len = salad_kept_length(
+                int(onsets[i]) if mask_after is not None else -1,
+                len(generated),
+                mask_after,
+            )
             if distinct_ngram_ratio(generated, ngram, window) < max_ratio:
                 loops += 1
             elif (
@@ -1106,7 +1159,7 @@ def apply_overlong_filtering(
                 others += 1
             else:
                 continue
-            keep[i] = min(1.0, budget / len(generated))
+            keep[i] = min(1.0, budget / kept_len)
         print(
             f"  overlong filtering: {int(truncated.sum())} truncated, "
             f"{loops} repetition loops, {salads} word-salad and {others} other kept "
@@ -1894,6 +1947,11 @@ def grpo_train(
                     repeated_batch = apply_reward_shaping(
                         repeated_batch, master_config["grpo"]["reward_shaping"]
                     )
+                truncated_reward = master_config["grpo"].get("truncated_reward", None)
+                if truncated_reward is not None:
+                    repeated_batch = apply_truncated_reward(
+                        repeated_batch, truncated_reward
+                    )
                 degeneration_cfg = master_config["grpo"].get("degeneration_penalty")
                 if degeneration_cfg and degeneration_cfg["enabled"]:
                     repeated_batch = apply_degeneration_penalty(
@@ -2031,6 +2089,7 @@ def grpo_train(
                         repeated_batch = apply_overlong_filtering(
                             repeated_batch,
                             master_config["grpo"].get("overlong_repetition"),
+                            master_config["grpo"].get("salad_penalty"),
                         )
                     elif master_config["grpo"].get("overlong_length_normalization"):
                         repeated_batch = apply_overlong_length_normalization(
@@ -3439,6 +3498,7 @@ def async_grpo_train(
                         repeated_batch = apply_overlong_filtering(
                             repeated_batch,
                             master_config["grpo"].get("overlong_repetition"),
+                            master_config["grpo"].get("salad_penalty"),
                         )
                     elif master_config["grpo"].get("overlong_length_normalization"):
                         repeated_batch = apply_overlong_length_normalization(
@@ -3459,6 +3519,31 @@ def async_grpo_train(
                                 message["generation_logprobs"] = torch.zeros_like(
                                     message["token_ids"], dtype=torch.float32
                                 )
+                    # [CUSTOM] Digit salad: keep the tokens up to onset +
+                    # mask_after_tokens in the loss, so the penalty lands on the
+                    # switch into salad (see nemo_rl.algorithms.salad).
+                    salad_cfg = master_config["grpo"].get("salad_penalty")
+                    if (
+                        salad_cfg
+                        and salad_cfg["enabled"]
+                        and "salad_onset" in repeated_batch
+                    ):
+                        onsets = repeated_batch["salad_onset"]
+                        masked = sum(
+                            mask_salad_tokens(
+                                message_log,
+                                int(onsets[i]),
+                                salad_cfg.get("mask_after_tokens", 512),
+                            )
+                            for i, message_log in enumerate(
+                                repeated_batch["message_log"]
+                            )
+                        )
+                        print(
+                            f"  salad mask: {int((onsets >= 0).sum())} samples, "
+                            f"{masked} tokens masked",
+                            flush=True,
+                        )
 
                     # Convert to flat format for training
                     flat_messages, input_lengths = batched_message_log_to_flat_message(

@@ -885,6 +885,10 @@ class VllmGeneration(GenerationInterface):
             "num_pending_samples": {},  # dp_idx -> list[int]
             "kv_cache_usage_perc": {},  # dp_idx -> list[float]
             "generation_tokens": {},  # dp_idx -> list[int]
+            # [CUSTOM 2026-11-20] cumulative vLLM counters (see vllm_worker_async)
+            "num_preemptions": {},
+            "prompt_tokens": {},
+            "prompt_tokens_recomputed": {},
         }
 
         for dp_idx, stats in zip(dp_indices, results):
@@ -904,6 +908,9 @@ class VllmGeneration(GenerationInterface):
             generation_tokens = stats.get("generation_tokens")
             if generation_tokens:
                 vllm_logger_metrics["generation_tokens"][dp_idx] = generation_tokens
+            for k in ("num_preemptions", "prompt_tokens", "prompt_tokens_recomputed"):
+                if stats.get(k):
+                    vllm_logger_metrics[k][dp_idx] = stats[k]
 
         return vllm_logger_metrics
 

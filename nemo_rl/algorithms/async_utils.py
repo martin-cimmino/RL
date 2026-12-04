@@ -32,7 +32,9 @@ from nemo_rl.algorithms.grpo import MasterConfig, scale_rewards
 from nemo_rl.algorithms.reward_functions import (
     apply_degeneration_penalty,
     apply_reward_shaping,
+    apply_truncated_reward,
 )
+from nemo_rl.algorithms.salad import SaladDetector, apply_salad_penalty
 from nemo_rl.data.interfaces import DatumSpec
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.environments.interfaces import EnvironmentInterface
@@ -345,6 +347,8 @@ class AsyncTrajectoryCollector:
     ):
         self.policy_generation = policy_generation
         self.tokenizer = tokenizer
+        # [CUSTOM] Built on first use; caches every decoded token piece.
+        self._salad_detector: Optional[SaladDetector] = None
         self.task_to_env = task_to_env
         self.master_config = master_config
         self.replay_buffer = replay_buffer
@@ -1273,6 +1277,20 @@ class AsyncTrajectoryCollector:
             shaping_cfg = grpo_cfg.get("reward_shaping")
             if shaping_cfg and shaping_cfg.get("enabled"):
                 final_batch_cpu = apply_reward_shaping(final_batch_cpu, shaping_cfg)
+            truncated_reward = grpo_cfg.get("truncated_reward", None)
+            if truncated_reward is not None:
+                final_batch_cpu = apply_truncated_reward(
+                    final_batch_cpu, truncated_reward
+                )
+            # [CUSTOM] Digit salad: reward cap for finished responses too, and the
+            # onset the training loop masks the loss after (see nemo_rl.algorithms.salad).
+            salad_cfg = grpo_cfg.get("salad_penalty")
+            if salad_cfg and salad_cfg["enabled"]:
+                if self._salad_detector is None:
+                    self._salad_detector = SaladDetector(self.tokenizer, salad_cfg)
+                final_batch_cpu = apply_salad_penalty(
+                    final_batch_cpu, self._salad_detector, salad_cfg
+                )
             degeneration_cfg = grpo_cfg.get("degeneration_penalty")
             if degeneration_cfg and degeneration_cfg["enabled"]:
                 final_batch_cpu = apply_degeneration_penalty(

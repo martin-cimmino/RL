@@ -650,6 +650,35 @@ def print_performance_metrics(
                     "Num Pending Samples",
                     None,
                 )
+        # [CUSTOM 2026-11-20] one-line KV / preemption / throughput summary for this step
+        # (counters are cumulative per engine; delta = last - first sample in the window).
+        try:
+            def _delta(name):
+                d = vllm_logger_metrics.get(name) or {}
+                return sum((v[-1] - v[0]) for v in d.values() if len(v) >= 2), len(d)
+
+            kv = vllm_logger_metrics.get("kv_cache_usage_perc") or {}
+            kv_vals = [x for v in kv.values() for x in v]
+            kv_mean = sum(kv_vals) / len(kv_vals) if kv_vals else float("nan")
+            kv_max = max(kv_vals) if kv_vals else float("nan")
+            kv_full = (
+                sum(1 for x in kv_vals if x >= 0.95) / len(kv_vals) if kv_vals else float("nan")
+            )
+            n_samples = max((len(v) for v in kv.values()), default=0)
+            window_s = n_samples * vllm_metrics_logger_interval
+            gen_tok, n_eng = _delta("generation_tokens")
+            preempt, _ = _delta("num_preemptions")
+            prompt_tok, _ = _delta("prompt_tokens")
+            recomp_tok, _ = _delta("prompt_tokens_recomputed")
+            tps = gen_tok / max(n_eng, 1) / window_s if window_s > 0 else float("nan")
+            print(
+                f"  • vLLM KV/preempt summary: kv_usage mean {kv_mean:.3f} max {kv_max:.3f} "
+                f"frac>=0.95 {kv_full:.3f} | preemptions {preempt:.0f} | gen_tokens {gen_tok:.0f} "
+                f"({tps:.0f} tok/s/engine over {window_s:.0f}s, {n_eng} engines) | "
+                f"prompt_tokens {prompt_tok:.0f} recomputed {recomp_tok:.0f}"
+            )
+        except Exception as e:  # never break training on a diagnostics print
+            print(f"  • vLLM KV/preempt summary failed: {e!r}")
 
     # =====================================================
     # Throughputs
