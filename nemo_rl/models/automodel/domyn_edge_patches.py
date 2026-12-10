@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Domyn. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 # [CUSTOM] This entire file is DomynEdge-specific Automodel integration code, vendored from
 # the bare-metal branch (see also nemo_rl/models/generation/vllm/domyn_edge{,_config}.py for
 # the vLLM-side counterpart). Kept in its own module -- rather than inline in setup.py -- so
