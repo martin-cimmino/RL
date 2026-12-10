@@ -264,8 +264,14 @@ Depending on your data shape, you may want to change these values."""
         max_attempts, trial = self.rollout_max_attempts_to_avoid_lp_nan, 0
         while trial < max_attempts:
             nemo_gym_num_rows = len(nemo_gym_examples)
+            # [CUSTOM-NO-RETRY-ON-TIMEOUT 2026-12-10] A rollout that outlives Gym's 3,600 s
+            # client timeout comes back masked instead of being relaunched every hour (see
+            # Gym's server_utils.request): in edge-agenticv3-32node-1e-6 those relaunches held
+            # training steps for up to 7 h waiting on a single harbor group.
             nemo_gym_result_iterator = self.rch.run_examples(
-                examples=nemo_gym_examples, head_server_config=self.head_server_config
+                examples=nemo_gym_examples,
+                head_server_config=self.head_server_config,
+                mask_timeouts=True,
             )
 
             nemo_rl_rowidxs = []

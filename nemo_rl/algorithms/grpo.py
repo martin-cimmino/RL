@@ -3440,6 +3440,26 @@ def grpo_train(
         current_step = 0  # Reset step counter for new epoch
 
 
+def _val_accuracy(
+    rewards: list[float], env_masked: list[bool]
+) -> tuple[float, float, float]:
+    """Return (accuracy over unmasked rows, accuracy over all rows, masked rate).
+
+    Every value is 0.0 when there are no rows; accuracy is 0.0 when every row is masked.
+    """
+    if len(rewards) != len(env_masked):
+        raise ValueError(
+            f"{len(rewards)} validation rewards but {len(env_masked)} env_masked flags"
+        )
+    if not rewards:
+        return 0.0, 0.0, 0.0
+    rewards_t = torch.tensor(rewards, dtype=torch.float32)
+    masked_t = torch.tensor(env_masked, dtype=torch.bool)
+    unmasked = rewards_t[~masked_t]
+    accuracy = unmasked.mean().item() if unmasked.numel() > 0 else 0.0
+    return accuracy, rewards_t.mean().item(), masked_t.float().mean().item()
+
+
 def validate(
     policy_generation: GenerationInterface,
     val_dataloader: Optional[StatefulDataLoader],
@@ -3462,6 +3482,7 @@ def validate(
         print(f"▶ Starting validation at step {step}...", flush=True)
 
         total_rewards = []
+        total_env_masked = []
         total_lengths = []
         all_message_logs = []  # Collect all message logs
 
@@ -3524,6 +3545,13 @@ def validate(
                 )
 
             total_rewards.extend(val_batch["total_reward"].tolist())
+            # [CUSTOM-VAL-ACCURACY-ENV-MASKED 2026-12-10] only the NeMo-Gym path sets
+            # env_masked; other rollout paths never mask, so treat them as all-False.
+            batch_env_masked = val_batch.get("env_masked")
+            if batch_env_masked is None:
+                total_env_masked.extend([False] * len(val_batch["total_reward"]))
+            else:
+                total_env_masked.extend(bool(m) for m in batch_env_masked.tolist())
             total_lengths.append(gen_metrics["mean_gen_tokens_per_sample"])
 
             # Collect message logs for later display
@@ -3555,12 +3583,15 @@ def validate(
             all_message_logs.extend(to_env)
 
         # Calculate validation metrics
-        num_samples = len(total_rewards)
-        if num_samples > 0:
-            rewards_t = torch.tensor(total_rewards, dtype=torch.float32)
-            accuracy = rewards_t.mean().item()
-        else:
-            accuracy = 0.0
+        # [CUSTOM-VAL-ACCURACY-ENV-MASKED 2026-12-10] rows the environment masked
+        # (e.g. SWE rollouts that crashed into a placeholder) carry reward 0 but say
+        # nothing about the policy. Counting them as failures dragged val:accuracy
+        # (the checkpoint-selection metric) from 0.629 to 0.594 at step 100 of
+        # edge-agenticv3-32node-1e-6, and made it track infra flakiness. accuracy now
+        # averages only unmasked rows; the old mean stays as accuracy_incl_masked.
+        accuracy, accuracy_incl_masked, env_masked_rate = _val_accuracy(
+            total_rewards, total_env_masked
+        )
 
         avg_length = (
             sum(total_lengths) / len(total_lengths) if len(total_lengths) > 0 else 0.0
@@ -3579,6 +3610,8 @@ def validate(
 
         val_metrics = {
             "accuracy": accuracy,
+            "accuracy_incl_masked": accuracy_incl_masked,
+            "env_masked_rate": env_masked_rate,
             "avg_length": avg_length,
             **additional_metrics_to_report,
         }
@@ -3605,7 +3638,11 @@ def validate(
 
     # Print summary of validation results
     print("\n📊 Validation Results:")
-    print(f"    • Accuracy: {accuracy:.4f}")
+    print(f"    • Accuracy: {accuracy:.4f} (unmasked rows only)")
+    print(
+        f"    • Accuracy incl. env-masked rows: {accuracy_incl_masked:.4f}"
+        f" (env-masked rate {env_masked_rate:.4f})"
+    )
     print(f"    • Average response length: {avg_length:.1f} tokens")
     print(f"    • Samples processed: {len(total_rewards)}", flush=True)
 

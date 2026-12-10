@@ -32,6 +32,7 @@ from nemo_rl.algorithms.grpo import (
     _default_grpo_save_state,
     _resolve_message_level_advantage_penalties,
     _should_use_async_rollouts,
+    _val_accuracy,
     aggregate_rollout_metrics,
     apply_overlong_filtering,
     apply_overlong_length_normalization,
@@ -3449,3 +3450,26 @@ class TestAggregateRolloutMetrics:
         assert result["total_turns"] == 45
         assert result["accuracy"] == pytest.approx(0.8)
         assert result["min_accuracy_rate"] == pytest.approx(0.2)
+
+
+class TestValAccuracy:
+    def test_excludes_env_masked_rows(self):
+        accuracy, accuracy_incl_masked, masked_rate = _val_accuracy(
+            [1.0, 0.0, 1.0, 0.0], [False, False, False, True]
+        )
+        assert accuracy == pytest.approx(2 / 3)
+        assert accuracy_incl_masked == pytest.approx(0.5)
+        assert masked_rate == pytest.approx(0.25)
+
+    def test_no_masked_rows_matches_plain_mean(self):
+        assert _val_accuracy([1.0, 0.5], [False, False]) == pytest.approx(
+            (0.75, 0.75, 0.0)
+        )
+
+    def test_all_masked_and_empty(self):
+        assert _val_accuracy([0.0, 0.0], [True, True]) == pytest.approx((0.0, 0.0, 1.0))
+        assert _val_accuracy([], []) == (0.0, 0.0, 0.0)
+
+    def test_length_mismatch_raises(self):
+        with pytest.raises(ValueError):
+            _val_accuracy([1.0], [])

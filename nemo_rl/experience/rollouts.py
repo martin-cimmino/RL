@@ -1537,7 +1537,10 @@ def run_async_nemo_gym_rollout(
 
         per_agent_metrics = {}
         for agent_name, agent_results in agent_to_results.items():
-            keys = agent_results[0].keys()
+            # [CUSTOM-NO-RETRY-ON-TIMEOUT 2026-12-10] Every key any result has, not only the
+            # first's: a timed-out rollout comes back as a minimal masked result (Gym's
+            # timed_out_rollout_result), and only it carries `rollout_timed_out`.
+            keys = dict.fromkeys(key for r in agent_results for key in r)
             for key in keys:
                 values = [
                     float(r[key])
