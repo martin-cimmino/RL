@@ -41,6 +41,7 @@ from nemo_rl.experience.interfaces import Completion, PromptGroupRecord
 from nemo_rl.experience.rollout_manager import RolloutManager
 from nemo_rl.experience.rollouts import (
     _calculate_single_metric,
+    _per_agent_scalar_metrics,
     generate_responses_async,
     run_async_multi_turn_rollout,
     run_async_nemo_gym_rollout,
@@ -102,6 +103,56 @@ class TestCalculateSingleMetric:
         result = _calculate_single_metric([5.0, 5.0], batch_size=2, key_name="test")
 
         assert result["test/stddev"] == 0.0
+
+
+class TestPerAgentScalarMetrics:
+    """Per-agent stats of NeMo-Gym results, with timed-out placeholders set apart."""
+
+    @staticmethod
+    def _results():
+        timed_out = {"reward": 0.0, "mask_sample": True, "rollout_timed_out": True}
+        real = [
+            {"reward": 1.0, "num_turns": 4, "eval_timed_out": True, "note": "x"},
+            {"reward": 0.0, "num_turns": 2, "eval_timed_out": None},
+            {"reward": 1.0, "eval_timed_out": False, "mask_sample": False},
+        ]
+        return [real[0], timed_out, real[1], timed_out, real[2]]
+
+    def test_timeout_rate_counts_every_result(self):
+        m = _per_agent_scalar_metrics("a", self._results())
+        assert m["a/rollout_timed_out/mean"] == pytest.approx(2 / 5)
+
+    def test_placeholders_stay_out_of_other_stats(self):
+        m = _per_agent_scalar_metrics("a", self._results())
+        assert m["a/reward/mean"] == pytest.approx(2 / 3)
+        assert m["a/reward/min"] == 0.0
+        # mask_sample is set only on the placeholders and one real result.
+        assert m["a/mask_sample/mean"] == 0.0
+
+    def test_numeric_keys_average_over_results_that_have_them(self):
+        m = _per_agent_scalar_metrics("a", self._results())
+        assert m["a/num_turns/mean"] == pytest.approx(3.0)
+        assert m["a/num_turns/min"] == 2.0
+
+    def test_missing_flags_count_as_false(self):
+        m = _per_agent_scalar_metrics("a", self._results())
+        assert m["a/eval_timed_out/mean"] == pytest.approx(1 / 3)
+        assert "a/note/mean" not in m
+
+    def test_run_deadline_flag_is_a_timeout(self):
+        results = [
+            {"reward": 0.0, "mask_sample": True, "run_deadline_exceeded": 1},
+            {"reward": 1.0, "run_deadline_exceeded": 0},
+        ]
+        m = _per_agent_scalar_metrics("a", results)
+        assert m["a/run_deadline_exceeded/mean"] == pytest.approx(0.5)
+        assert m["a/reward/mean"] == 1.0
+
+    def test_all_timed_out_reports_only_the_rate(self):
+        results = [{"reward": 0.0, "mask_sample": True, "rollout_timed_out": True}]
+        m = _per_agent_scalar_metrics("a", results)
+        assert m["a/rollout_timed_out/mean"] == 1.0
+        assert "a/reward/mean" not in m
 
 
 class _DummyTokenizer:
@@ -930,6 +981,8 @@ def test_run_async_nemo_gym_rollout(
             "loss_multiplier": torch.tensor([1.0, 1.0]),
             "total_reward": torch.tensor([0.0, 0.0]),
             "truncated": torch.tensor([False, False]),
+            "env_masked": torch.tensor([False, False]),
+            "rollout_timed_out": torch.tensor([False, False]),
         },
         "rollout_metrics": {
             # core metrics
@@ -968,6 +1021,9 @@ def test_run_async_nemo_gym_rollout(
             "total_reward/histogram": None,
             "natural_termination_rate": None,
             "truncation_rate": None,
+            "env_masked_rate": None,
+            "rollout_timeout_rate": None,
+            "mean_prompt_length": None,
             # per agent metrics
             "example_multi_step_simple_agent/full_result": None,
             "example_multi_step_simple_agent/accuracy/histogram": None,
@@ -1009,6 +1065,8 @@ def test_run_async_nemo_gym_rollout(
         final_batch["total_reward"] = final_batch["total_reward"].tolist()
         final_batch["loss_multiplier"] = final_batch["loss_multiplier"].tolist()
         final_batch["length"] = final_batch["length"].tolist()
+        for key in ("env_masked", "rollout_timed_out"):
+            final_batch[key] = final_batch[key].tolist()
         # truncated depends on exact generation output which is not reproducible,
         # so just verify each value is a bool rather than checking exact values
         if "truncated" in final_batch:

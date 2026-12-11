@@ -33,6 +33,7 @@ from nemo_rl.algorithms.grpo import (
     _resolve_message_level_advantage_penalties,
     _should_use_async_rollouts,
     _val_accuracy,
+    _val_row_flags,
     aggregate_rollout_metrics,
     apply_overlong_filtering,
     apply_overlong_length_normalization,
@@ -588,8 +589,7 @@ class StubReplayBuffer:
             return {
                 "trajectories": trajectories,
                 "avg_trajectory_age": 0.5,
-                "target_weight_versions": [current_weight_version]
-                * num_prompt_groups,
+                "target_weight_versions": [current_weight_version] * num_prompt_groups,
                 "expired_dropped_total": 0,
                 "expired_prompt_uids": [],
             }
@@ -774,7 +774,9 @@ class StubAsyncTrajectoryCollector:
     def get_target_stats(self):
         """Per-target generation stats - {} like the real collector for an unknown target"""
         mock = MagicMock()
-        mock.remote = MagicMock(return_value={})  # ray.get is patched to pass dicts through
+        mock.remote = MagicMock(
+            return_value={}
+        )  # ray.get is patched to pass dicts through
         return mock
 
 
@@ -1357,7 +1359,10 @@ def _length_norm_batch(lengths, truncated, loss_multiplier=None, history_tokens=
         if history_tokens:
             # A few-shot assistant turn from the prompt: not generated.
             messages += [
-                {"role": "assistant", "token_ids": torch.zeros(history_tokens, dtype=torch.long)},
+                {
+                    "role": "assistant",
+                    "token_ids": torch.zeros(history_tokens, dtype=torch.long),
+                },
                 {"role": "user", "token_ids": torch.zeros(3, dtype=torch.long)},
             ]
         messages.append(
@@ -1399,14 +1404,18 @@ def test_apply_overlong_length_normalization_scales_truncated_to_mean_finished()
 
 def test_apply_overlong_length_normalization_keeps_existing_masks_and_no_truncation():
     batch = _length_norm_batch(
-        lengths=[100, 300, 1000], truncated=[False, False, True], loss_multiplier=[1.0, 0.0, 0.0]
+        lengths=[100, 300, 1000],
+        truncated=[False, False, True],
+        loss_multiplier=[1.0, 0.0, 0.0],
     )
     result = apply_overlong_length_normalization(batch)
     # an already-masked sample stays masked
     assert result["loss_multiplier"].tolist() == [1.0, 0.0, 0.0]
 
     untouched = _length_norm_batch(lengths=[100, 300], truncated=[False, False])
-    assert apply_overlong_length_normalization(untouched)["loss_multiplier"].tolist() == [1.0, 1.0]
+    assert apply_overlong_length_normalization(untouched)[
+        "loss_multiplier"
+    ].tolist() == [1.0, 1.0]
 
 
 def test_apply_overlong_length_normalization_all_truncated_uses_all_samples():
@@ -3454,22 +3463,61 @@ class TestAggregateRolloutMetrics:
 
 class TestValAccuracy:
     def test_excludes_env_masked_rows(self):
-        accuracy, accuracy_incl_masked, masked_rate = _val_accuracy(
+        accuracy, accuracy_incl_masked, masked_rate, timeout_rate = _val_accuracy(
             [1.0, 0.0, 1.0, 0.0], [False, False, False, True]
         )
         assert accuracy == pytest.approx(2 / 3)
         assert accuracy_incl_masked == pytest.approx(0.5)
         assert masked_rate == pytest.approx(0.25)
+        assert timeout_rate == 0.0
+
+    def test_timed_out_rows_count_as_failures(self):
+        # 80 scored rows with 50 correct plus 20 timeouts must not beat 60/100.
+        rewards = [1.0] * 50 + [0.0] * 30 + [0.0] * 20
+        masked = [False] * 80 + [True] * 20
+        timed_out = [False] * 80 + [True] * 20
+        accuracy, _, masked_rate, timeout_rate = _val_accuracy(
+            rewards, masked, timed_out
+        )
+        assert accuracy == pytest.approx(0.5)
+        assert masked_rate == pytest.approx(0.2)
+        assert timeout_rate == pytest.approx(0.2)
+
+    def test_timed_out_placeholder_reward_is_ignored(self):
+        accuracy, _, _, _ = _val_accuracy(
+            [1.0, 1.0, 1.0], [False, True, True], [False, True, False]
+        )
+        assert accuracy == pytest.approx(0.5)
 
     def test_no_masked_rows_matches_plain_mean(self):
         assert _val_accuracy([1.0, 0.5], [False, False]) == pytest.approx(
-            (0.75, 0.75, 0.0)
+            (0.75, 0.75, 0.0, 0.0)
         )
 
     def test_all_masked_and_empty(self):
-        assert _val_accuracy([0.0, 0.0], [True, True]) == pytest.approx((0.0, 0.0, 1.0))
-        assert _val_accuracy([], []) == (0.0, 0.0, 0.0)
+        assert _val_accuracy([0.0, 0.0], [True, True]) == pytest.approx(
+            (0.0, 0.0, 1.0, 0.0)
+        )
+        assert _val_accuracy([], []) == (0.0, 0.0, 0.0, 0.0)
 
     def test_length_mismatch_raises(self):
         with pytest.raises(ValueError):
             _val_accuracy([1.0], [])
+        with pytest.raises(ValueError):
+            _val_accuracy([1.0], [False], [])
+
+
+class TestValRowFlags:
+    def test_missing_fields_read_as_all_false(self):
+        assert _val_row_flags({}, 2) == ([False, False], [False, False])
+
+    def test_reads_both_fields(self):
+        batch = {
+            "env_masked": torch.tensor([True, False]),
+            "rollout_timed_out": torch.tensor([True, False]),
+        }
+        assert _val_row_flags(batch, 2) == ([True, False], [True, False])
+
+    def test_row_count_mismatch_raises(self):
+        with pytest.raises(ValueError):
+            _val_row_flags({"env_masked": torch.tensor([True])}, 2)

@@ -53,6 +53,8 @@ from nemo_rl.algorithms.grpo import (
     _log_mixed_rewards_and_advantages_information,
     _should_log_nemo_gym_responses,
     _should_use_nemo_gym,
+    _val_accuracy,
+    _val_row_flags,
     compute_and_apply_seq_logprob_error_masking,
     refit_policy_generation,
     scale_rewards,
@@ -252,10 +254,17 @@ def validate_sync(
 
     timer = Timer()
     total_rewards: list[float] = []
+    total_env_masked: list[bool] = []
+    total_timed_out: list[bool] = []
     total_lengths: list[float] = []
     all_message_logs: list[list[dict[str, str]]] = []
     additional_metrics: dict[str, Any] = {}
     capture_extras = _should_use_nemo_gym(master_config)
+    carry_keys = ["total_reward", "turn_roles", "turn_contents"]
+    if capture_extras:
+        # [CUSTOM-ROLLOUT-TIMEOUT 2026-12-11] Only the NeMo-Gym path sets these; see
+        # _val_accuracy.
+        carry_keys += ["env_masked", "rollout_timed_out"]
 
     with timer.time("total_validation_time"):
         print(f"▶ Starting validation at step {step}...", flush=True)
@@ -275,12 +284,17 @@ def validate_sync(
                     first_iter=False,
                     finish_generation=False,
                     task_to_env_override=val_task_to_env,
-                    carry_keys=["total_reward", "turn_roles", "turn_contents"],
+                    carry_keys=carry_keys,
                 )
             )
             roles = driver_carry["turn_roles"]
             contents = driver_carry["turn_contents"]
             total_rewards.extend(driver_carry["total_reward"].tolist())
+            batch_env_masked, batch_timed_out = _val_row_flags(
+                driver_carry, len(driver_carry["total_reward"])
+            )
+            total_env_masked.extend(batch_env_masked)
+            total_timed_out.extend(batch_timed_out)
             total_lengths.append(rollout_metrics["mean_gen_tokens_per_sample"])
             all_message_logs.extend(
                 [{"role": r, "content": c} for r, c in zip(roles[i], contents[i])]
@@ -290,16 +304,18 @@ def validate_sync(
                 additional_metrics = rollout_metrics
             policy.finish_step(meta)
 
-        accuracy = (
-            torch.tensor(total_rewards, dtype=torch.float32).mean().item()
-            if total_rewards
-            else 0.0
+        accuracy, accuracy_incl_masked, env_masked_rate, rollout_timeout_rate = (
+            _val_accuracy(total_rewards, total_env_masked, total_timed_out)
         )
         avg_length = sum(total_lengths) / len(total_lengths) if total_lengths else 0.0
+        # The last batch's rollout metrics go first so the aggregates override theirs.
         val_metrics = {
-            "accuracy": accuracy,
-            "avg_length": avg_length,
             **additional_metrics,
+            "accuracy": accuracy,
+            "accuracy_incl_masked": accuracy_incl_masked,
+            "env_masked_rate": env_masked_rate,
+            "rollout_timeout_rate": rollout_timeout_rate,
+            "avg_length": avg_length,
         }
         try:
             print_message_log_samples(
