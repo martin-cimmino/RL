@@ -15,6 +15,7 @@ import gc
 import os
 import time
 import warnings
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from typing import Any, Callable, NotRequired, Optional, TypedDict, TypeVar, cast
@@ -3440,6 +3441,63 @@ def grpo_train(
         current_step = 0  # Reset step counter for new epoch
 
 
+def _val_row_flags(
+    batch: Mapping[str, Any], num_rows: int
+) -> tuple[list[bool], list[bool]]:
+    """Per-row (env_masked, rollout_timed_out) flags of a validation batch.
+
+    Only the NeMo-Gym rollout path sets these fields; other paths never mask or time
+    out, so a missing field reads as all-False.
+    """
+
+    def _flags(key: str) -> list[bool]:
+        values = batch.get(key)
+        if values is None:
+            return [False] * num_rows
+        flags = [bool(v) for v in values.tolist()]
+        if len(flags) != num_rows:
+            raise ValueError(f"{len(flags)} {key} flags for {num_rows} rows")
+        return flags
+
+    return _flags("env_masked"), _flags("rollout_timed_out")
+
+
+def _val_accuracy(
+    rewards: list[float],
+    env_masked: list[bool],
+    timed_out: Optional[list[bool]] = None,
+) -> tuple[float, float, float, float]:
+    """Return (accuracy, accuracy over all rows, env-masked rate, timeout rate).
+
+    accuracy leaves out env-masked rows (infra failures that say nothing about the
+    policy) but scores timed-out rows as failures: a timeout is often the policy's own
+    doing (long or looping episodes), and dropping it would let a checkpoint that times
+    out more score higher. Timed-out rows are env-masked too, so they count in the
+    masked rate as well. Every value is 0.0 when there are no rows, and accuracy is 0.0
+    when every row is dropped.
+    """
+    if timed_out is None:
+        timed_out = [False] * len(rewards)
+    if not len(rewards) == len(env_masked) == len(timed_out):
+        raise ValueError(
+            f"{len(rewards)} validation rewards but {len(env_masked)} env_masked "
+            f"and {len(timed_out)} rollout_timed_out flags"
+        )
+    if not rewards:
+        return 0.0, 0.0, 0.0, 0.0
+    rewards_t = torch.tensor(rewards, dtype=torch.float32)
+    masked_t = torch.tensor(env_masked, dtype=torch.bool)
+    timed_out_t = torch.tensor(timed_out, dtype=torch.bool)
+    scored = rewards_t.masked_fill(timed_out_t, 0.0)[~masked_t | timed_out_t]
+    accuracy = scored.mean().item() if scored.numel() > 0 else 0.0
+    return (
+        accuracy,
+        rewards_t.mean().item(),
+        masked_t.float().mean().item(),
+        timed_out_t.float().mean().item(),
+    )
+
+
 def validate(
     policy_generation: GenerationInterface,
     val_dataloader: Optional[StatefulDataLoader],
@@ -3462,6 +3520,8 @@ def validate(
         print(f"▶ Starting validation at step {step}...", flush=True)
 
         total_rewards = []
+        total_env_masked = []
+        total_timed_out = []
         total_lengths = []
         all_message_logs = []  # Collect all message logs
 
@@ -3524,6 +3584,12 @@ def validate(
                 )
 
             total_rewards.extend(val_batch["total_reward"].tolist())
+            # [CUSTOM-VAL-ACCURACY-ENV-MASKED 2026-12-10] see _val_accuracy.
+            batch_env_masked, batch_timed_out = _val_row_flags(
+                val_batch, len(val_batch["total_reward"])
+            )
+            total_env_masked.extend(batch_env_masked)
+            total_timed_out.extend(batch_timed_out)
             total_lengths.append(gen_metrics["mean_gen_tokens_per_sample"])
 
             # Collect message logs for later display
@@ -3555,12 +3621,16 @@ def validate(
             all_message_logs.extend(to_env)
 
         # Calculate validation metrics
-        num_samples = len(total_rewards)
-        if num_samples > 0:
-            rewards_t = torch.tensor(total_rewards, dtype=torch.float32)
-            accuracy = rewards_t.mean().item()
-        else:
-            accuracy = 0.0
+        # [CUSTOM-VAL-ACCURACY-ENV-MASKED 2026-12-10] rows the environment masked
+        # (e.g. SWE rollouts that crashed into a placeholder) carry reward 0 but say
+        # nothing about the policy. Counting them as failures dragged val:accuracy
+        # (the checkpoint-selection metric) from 0.629 to 0.594 at step 100 of
+        # edge-agenticv3-32node-1e-6, and made it track infra flakiness. accuracy now
+        # leaves them out, except timeouts, which count as failures; the old mean stays
+        # as accuracy_incl_masked.
+        accuracy, accuracy_incl_masked, env_masked_rate, rollout_timeout_rate = (
+            _val_accuracy(total_rewards, total_env_masked, total_timed_out)
+        )
 
         avg_length = (
             sum(total_lengths) / len(total_lengths) if len(total_lengths) > 0 else 0.0
@@ -3577,10 +3647,15 @@ def validate(
                 if "full_result" not in k
             }
 
+        # The last batch's rollout metrics go first: they have their own
+        # env_masked_rate and rollout_timeout_rate, which the aggregates must override.
         val_metrics = {
-            "accuracy": accuracy,
-            "avg_length": avg_length,
             **additional_metrics_to_report,
+            "accuracy": accuracy,
+            "accuracy_incl_masked": accuracy_incl_masked,
+            "env_masked_rate": env_masked_rate,
+            "rollout_timeout_rate": rollout_timeout_rate,
+            "avg_length": avg_length,
         }
 
         # Print sample conversations only once at the end of validation
@@ -3605,7 +3680,12 @@ def validate(
 
     # Print summary of validation results
     print("\n📊 Validation Results:")
-    print(f"    • Accuracy: {accuracy:.4f}")
+    print(f"    • Accuracy: {accuracy:.4f} (infra-masked rows excluded)")
+    print(
+        f"    • Accuracy incl. env-masked rows: {accuracy_incl_masked:.4f}"
+        f" (env-masked rate {env_masked_rate:.4f},"
+        f" timeout rate {rollout_timeout_rate:.4f})"
+    )
     print(f"    • Average response length: {avg_length:.1f} tokens")
     print(f"    • Samples processed: {len(total_rewards)}", flush=True)
 

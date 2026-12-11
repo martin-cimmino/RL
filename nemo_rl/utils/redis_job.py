@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Domyn. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 """Optional Redis instance.
 
 This backs nemo_rl.utils.rate_limiter, colocated on this training job's own head node as

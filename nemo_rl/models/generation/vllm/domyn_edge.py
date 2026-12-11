@@ -1,5 +1,5 @@
-# SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-License-Identifier: Apache-2.0
 #
 # bare-metal: vendored from the `domyn-edge-leonardo` branch of
 # https://github.com/igeniusai/vllm-domyn-edge (a fork of vllm-project/vllm),
