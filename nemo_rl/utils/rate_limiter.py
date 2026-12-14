@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Domyn. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 """Distributed, Redis-backed rate limiter for outbound tool calls (e.g. web-search APIs).
 
 Works across any number of workers/nodes since the count lives in Redis, not a local

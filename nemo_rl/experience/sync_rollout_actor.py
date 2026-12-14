@@ -63,6 +63,9 @@ from nemo_rl.utils.r3_trace import trace_rollout_payload
 # the training/dynamic-sampling path only handles tensors/lists. Validation
 # requests them explicitly to print per-sample message logs.
 OPT_IN_CARRY_KEYS: tuple[str, ...] = ("turn_roles", "turn_contents")
+# [CUSTOM-ROLLOUT-TIMEOUT 2026-12-11] Per-row flags only the NeMo-Gym rollout path sets,
+# carried from the final batch itself; validation reads them to score accuracy.
+OPT_IN_BATCH_CARRY_KEYS: tuple[str, ...] = ("env_masked", "rollout_timed_out")
 
 
 def _flatten_rollout_message_log_for_tq(
@@ -362,6 +365,9 @@ class SyncRolloutActor:
             for k in OPT_IN_CARRY_KEYS:
                 if k in carry_keys:
                     driver_carry[k] = decomposed[k]
+            for k in OPT_IN_BATCH_CARRY_KEYS:
+                if k in carry_keys and k in fb:
+                    driver_carry[k] = fb[k]
             missing = set(carry_keys) - driver_carry.keys()
             if missing:
                 raise KeyError(

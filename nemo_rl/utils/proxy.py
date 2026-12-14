@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Domyn. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 """[CUSTOM] Enable proxy connection via env variable passthrough.
 
 This module's only job is, when explicitly enabled in config, to read the proxy's URL

@@ -1323,6 +1323,51 @@ def _calculate_single_metric(
     }
 
 
+# [CUSTOM-ROLLOUT-TIMEOUT 2026-12-11] Keys Gym sets on a /run that ran past its time
+# budget: `rollout_timed_out` when the client gave up (timed_out_rollout_result),
+# `run_deadline_exceeded` when the agent server stopped it at its /run deadline. Either
+# result is masked and carries no real trajectory, so its reward is a placeholder 0.
+ROLLOUT_TIMEOUT_KEYS: tuple[str, ...] = ("rollout_timed_out", "run_deadline_exceeded")
+
+
+def rollout_timed_out(full_result: dict) -> bool:
+    """Whether a NeMo-Gym result is a rollout stopped for running past its time budget."""
+    return any(bool(full_result.get(key)) for key in ROLLOUT_TIMEOUT_KEYS)
+
+
+def _per_agent_scalar_metrics(agent_name: str, agent_results: list[dict]) -> dict:
+    """Stats of every scalar key in one agent's NeMo-Gym results.
+
+    [CUSTOM-ROLLOUT-TIMEOUT 2026-12-11] Timed-out results carry only placeholder values
+    (reward 0.0, mask_sample), so they count toward the timeout keys' rates and nothing
+    else. A key that holds only booleans is a flag: its rate counts results that lack it
+    (Gym's Optional fields dump as None) as False, as the old all-results mean did. Any
+    other key averages over the results that have it.
+    """
+    real_results = [r for r in agent_results if not rollout_timed_out(r)]
+    metrics: dict = {}
+    # Every key any result has, not only the first's: only timed-out results carry
+    # `rollout_timed_out`.
+    for key in dict.fromkeys(key for r in agent_results for key in r):
+        if key in ROLLOUT_TIMEOUT_KEYS:
+            values = [float(bool(r.get(key))) for r in agent_results]
+        else:
+            present = [
+                r[key]
+                for r in real_results
+                if isinstance(r.get(key), (bool, int, float))
+            ]
+            if present and all(isinstance(v, bool) for v in present):
+                values = [float(bool(r.get(key))) for r in real_results]
+            else:
+                values = [float(v) for v in present]
+        if values:
+            metrics.update(
+                _calculate_single_metric(values, len(values), f"{agent_name}/{key}")
+            )
+    return metrics
+
+
 def run_async_nemo_gym_rollout(
     policy_generation: GenerationInterface,
     input_batch: BatchedDataDict[DatumSpec],
@@ -1450,6 +1495,7 @@ def run_async_nemo_gym_rollout(
                 # swe_agents) report their own `mask_sample` signal for failure modes
                 # length-based truncation can't see.
                 "mask_sample": bool(r["full_result"].get("mask_sample")),
+                "timed_out": rollout_timed_out(r["full_result"]),
                 # [CUSTOM-ENV-MASK-SAMPLE 2026-12-03] Same prompt length later stored in
                 # `final_batch["length"]`, kept here too so the mean-prompt-length metric
                 # below can exclude masked placeholders without touching that field.
@@ -1492,6 +1538,11 @@ def run_async_nemo_gym_rollout(
             # samples excluded from the loss/baseline for an environment-reported failure, not
             # for hitting the token-length cap.
             "env_masked_rate": sum(m["mask_sample"] for m in all_sample_metrics)
+            / batch_size,
+            # [CUSTOM-ROLLOUT-TIMEOUT 2026-12-11] The part of env_masked_rate that ran past
+            # its time budget. Timeouts stay masked in training (no trajectory to score),
+            # so watch this for a policy drifting toward episodes too long to finish.
+            "rollout_timeout_rate": sum(m["timed_out"] for m in all_sample_metrics)
             / batch_size,
             # [CUSTOM-ENV-MASK-SAMPLE 2026-12-03] `final_batch["length"]` (used elsewhere,
             # e.g. sequence packing/padding) holds the real per-sample prompt length,
@@ -1537,19 +1588,9 @@ def run_async_nemo_gym_rollout(
 
         per_agent_metrics = {}
         for agent_name, agent_results in agent_to_results.items():
-            keys = agent_results[0].keys()
-            for key in keys:
-                values = [
-                    float(r[key])
-                    for r in agent_results
-                    if isinstance(r.get(key), (bool, int, float))
-                ]
-                if values:
-                    per_agent_metrics.update(
-                        _calculate_single_metric(
-                            values, len(agent_results), f"{agent_name}/{key}"
-                        )
-                    )
+            per_agent_metrics.update(
+                _per_agent_scalar_metrics(agent_name, agent_results)
+            )
 
             # Log the full result
             to_log = [[json.dumps(r, separators=((",", ":")))] for r in agent_results]
@@ -1579,7 +1620,7 @@ def run_async_nemo_gym_rollout(
     input_ids = batched_flat["token_ids"]
 
     # [CUSTOM-ENV-MASK-SAMPLE 2026-12-01] audit item #22: a sample the environment itself
-    # flagged unrecoverable must be excluded from the loss unconditionally. Unlike length-truncated samples, this can't be made conditional on overlong_filtering / 
+    # flagged unrecoverable must be excluded from the loss unconditionally. Unlike length-truncated samples, this can't be made conditional on overlong_filtering /
     # overlong_repetition.
     env_masked = torch.tensor(
         [m["mask_sample"] for m in all_sample_metrics], dtype=torch.bool
@@ -1608,6 +1649,11 @@ def run_async_nemo_gym_rollout(
                 [m["hit_max_tokens"] for m in all_sample_metrics], dtype=torch.bool
             ),
             "env_masked": env_masked,
+            # [CUSTOM-ROLLOUT-TIMEOUT 2026-12-11] Validation scores these as failures
+            # rather than dropping them with the other env-masked rows.
+            "rollout_timed_out": torch.tensor(
+                [m["timed_out"] for m in all_sample_metrics], dtype=torch.bool
+            ),
         }
     )
 

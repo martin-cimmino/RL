@@ -1,3 +1,5 @@
+# Copyright (c) 2026 Domyn. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 """DomynEdge model configuration."""
 
 from transformers import PretrainedConfig

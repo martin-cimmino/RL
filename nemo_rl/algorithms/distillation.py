@@ -29,6 +29,8 @@ from nemo_rl.algorithms.grpo import (
     _should_log_nemo_gym_responses,
     _should_use_async_rollouts,
     _should_use_nemo_gym,
+    _val_accuracy,
+    _val_row_flags,
     aggregate_rollout_metrics,
     refit_policy_generation,
 )
@@ -1143,6 +1145,8 @@ def validate(
         print(f"▶ Starting validation at step {step}...", flush=True)
 
         total_rewards = []  # Can be any metric. Setted to 'accuracy' by default.
+        total_env_masked: list[bool] = []
+        total_timed_out: list[bool] = []
         total_lengths = []
         all_message_logs = []  # Collect all message logs
 
@@ -1202,6 +1206,10 @@ def validate(
             rewards = val_batch["total_reward"]
 
             total_rewards.extend(rewards.tolist())
+            # [CUSTOM-ROLLOUT-TIMEOUT 2026-12-11] see grpo._val_accuracy.
+            batch_env_masked, batch_timed_out = _val_row_flags(val_batch, len(rewards))
+            total_env_masked.extend(batch_env_masked)
+            total_timed_out.extend(batch_timed_out)
             total_lengths.append(gen_metrics["mean_gen_tokens_per_sample"])
 
             # Collect message logs for later display
@@ -1215,17 +1223,20 @@ def validate(
             all_message_logs.extend(to_env)
 
         # Calculate validation metrics
-        accuracy = (
-            sum(total_rewards) / len(total_rewards) if len(total_rewards) > 0 else 0
+        accuracy, accuracy_incl_masked, env_masked_rate, rollout_timeout_rate = (
+            _val_accuracy(total_rewards, total_env_masked, total_timed_out)
         )
         avg_length = (
             sum(total_lengths) / len(total_lengths) if len(total_lengths) > 0 else 0
         )
 
         val_metrics = {
-            "accuracy": accuracy,
-            "avg_length": avg_length,
             **aggregate_rollout_metrics(validation_rollout_metrics),
+            "accuracy": accuracy,
+            "accuracy_incl_masked": accuracy_incl_masked,
+            "env_masked_rate": env_masked_rate,
+            "rollout_timeout_rate": rollout_timeout_rate,
+            "avg_length": avg_length,
         }
 
         # Print sample conversations only once at the end of validation
