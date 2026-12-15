@@ -215,7 +215,16 @@ class OverlongRepetitionConfig(TypedDict):
     token_budget: NotRequired[int]
 
 
+class EnvHealthConfig(BaseModel, extra="allow"):
+    """[CUSTOM-ENV-HEALTH 2026-12-14] See EnvHealthMonitor."""
+
+    max_masked_rate: float = 0.9
+    patience_steps: int = 3
+
+
 class GRPOConfig(TypedDict):
+    # null or absent: no check.
+    env_health: NotRequired[EnvHealthConfig | None]
     num_prompts_per_step: int
     num_generations_per_prompt: int
     max_num_epochs: int
@@ -2463,6 +2472,7 @@ def grpo_train(
     val_period = master_config.grpo["val_period"]
     colocated_inference = master_config.policy["generation"]["colocated"]["enabled"]
     refit_buffer_size_gb = master_config.policy.get("refit_buffer_size_gb")
+    env_health = EnvHealthMonitor(master_config.grpo.get("env_health"))
 
     # Initialize advantage estimator
     adv_estimator = _create_advantage_estimator(master_config)
@@ -2687,6 +2697,7 @@ def grpo_train(
                         rollout_metrics["mean_gen_tokens_per_sample"]
                     )
                     logger.log_metrics(rollout_metrics, total_steps + 1, prefix="train")
+                    env_health.check(rollout_metrics)
 
                 repeated_batch = scale_rewards(
                     repeated_batch, master_config.grpo["reward_scaling"]
@@ -3712,6 +3723,46 @@ def validate(
     return val_metrics, timing_metrics
 
 
+class EnvHealthMonitor:
+    """Stops training when an environment stops producing trainable samples.
+
+    [CUSTOM-ENV-HEALTH 2026-12-14] An environment whose infrastructure is down masks its
+    samples (e.g. brave_search when its pre-flight fails, swe_agents without an image), and
+    training goes on with the other environments. Nobody noticed for 22 steps of
+    edge-agenticv3-32node-1e-6 and 75 of edge-agenticv3.1-32node-1e-6 that the search
+    environment, half of the batch, had no working tools. If an agent's share of masked
+    samples stays at or above `max_masked_rate` for `patience_steps` steps in a row, check()
+    raises. A step without samples of an agent leaves its count unchanged.
+    """
+
+    _MASK_RATE_SUFFIX = "/mask_sample/mean"
+
+    def __init__(self, config: EnvHealthConfig | None):
+        self.config = config
+        self._steps_over: dict[str, int] = {}
+
+    def check(self, rollout_metrics: dict[str, Any]) -> None:
+        if not self.config:
+            return
+        for key, rate in rollout_metrics.items():
+            if not key.endswith(self._MASK_RATE_SUFFIX):
+                continue
+            agent = key[: -len(self._MASK_RATE_SUFFIX)]
+            if rate < self.config.max_masked_rate:
+                self._steps_over[agent] = 0
+                continue
+            self._steps_over[agent] = self._steps_over.get(agent, 0) + 1
+            if self._steps_over[agent] >= self.config.patience_steps:
+                raise RuntimeError(
+                    f"Environment '{agent}' is not producing trainable samples: {rate:.0%} of them "
+                    f"were masked in this step, and at least {self.config.max_masked_rate:.0%} "
+                    f"in each of the last {self._steps_over[agent]} steps. Its infrastructure is "
+                    "probably down (forward proxy, container images, time limits): see the "
+                    "mask_reason of its results and the environment's log. Set "
+                    "grpo.env_health to null to train without this check."
+                )
+
+
 def aggregate_rollout_metrics(
     per_group_metrics: dict[str, list],
 ) -> dict[str, Any]:
@@ -3845,6 +3896,7 @@ def async_grpo_train(
         master_config.grpo["async_grpo"].get("skip_solved_prompts", False)
     )
     max_num_epochs = master_config.grpo["max_num_epochs"]
+    env_health = EnvHealthMonitor(master_config.grpo.get("env_health"))
     # Buffer's running count of groups evicted for exceeding the age window;
     # logged per step as a difference.
     expired_dropped_seen = 0
@@ -4420,6 +4472,7 @@ def async_grpo_train(
                     )
 
                 print(f"Got trajectory batch (size: {repeated_batch.size})")
+                env_health.check(rollout_metrics)
 
                 print("▶ Processing rewards...")
                 with timer.time("reward_calculation"):

@@ -41,6 +41,7 @@ from nemo_rl.experience.interfaces import Completion, PromptGroupRecord
 from nemo_rl.experience.rollout_manager import RolloutManager
 from nemo_rl.experience.rollouts import (
     _calculate_single_metric,
+    _network_error_rate,
     _per_agent_scalar_metrics,
     generate_responses_async,
     run_async_multi_turn_rollout,
@@ -103,6 +104,37 @@ class TestCalculateSingleMetric:
         result = _calculate_single_metric([5.0, 5.0], batch_size=2, key_name="test")
 
         assert result["test/stddev"] == 0.0
+
+
+class TestNetworkErrorRate:
+    """[CUSTOM-ENV-HEALTH] Share of an agent's tool outputs that report a network failure."""
+
+    @staticmethod
+    def _result(*outputs):
+        items = [{"type": "function_call", "name": "search"}]
+        items += [{"type": "function_call_output", "output": o} for o in outputs]
+        return {"reward": 0.0, "response": {"output": items}}
+
+    def test_counts_outputs_that_report_a_network_failure(self):
+        results = [
+            self._result(
+                '{"search_results":"Error: fetch failed"}',
+                '{"page_content":"Error: could not resolve or connect to host \'a.org\'"}',
+            ),
+            self._result("pip._vendor.urllib3: ProxyError('Cannot connect to proxy.')"),
+            self._result('{"search_results":"1. Saarbrücken ..."}'),
+        ]
+        assert _network_error_rate(results) == pytest.approx(3 / 4)
+
+    def test_working_tools(self):
+        assert (
+            _network_error_rate([self._result("ok", "Error: HTTP 404 Not Found")])
+            == 0.0
+        )
+
+    def test_no_tool_output(self):
+        placeholder = {"reward": 0.0, "mask_sample": True, "response": {"output": []}}
+        assert _network_error_rate([placeholder, {"reward": 1.0}]) is None
 
 
 class TestPerAgentScalarMetrics:

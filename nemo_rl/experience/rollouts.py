@@ -19,6 +19,7 @@ import asyncio
 import copy
 import json
 import math
+import re
 import statistics
 import warnings
 from collections import defaultdict
@@ -1335,6 +1336,37 @@ def rollout_timed_out(full_result: dict) -> bool:
     return any(bool(full_result.get(key)) for key in ROLLOUT_TIMEOUT_KEYS)
 
 
+# [CUSTOM-ENV-HEALTH 2026-12-14] What tools print when the network or the forward proxy is down
+# (the texts seen in the rollouts of edge-agenticv3.1-32node-1e-6).
+_NETWORK_ERROR_RE = re.compile(
+    "fetch failed"
+    "|ProxyError"
+    "|Tunnel connection failed"
+    "|could not resolve or connect to host"
+    "|Temporary failure in name resolution"
+    "|Could not resolve host"
+    "|Network is unreachable"
+)
+
+
+def _network_error_rate(agent_results: list[dict]) -> float | None:
+    """Share of an agent's tool outputs that report a network failure; None without tool outputs.
+
+    [CUSTOM-ENV-HEALTH 2026-12-14] Not masked and not scored anywhere: a `pip install` that
+    fails in a SWE rollout, or a page that does not load, looks like any other tool output.
+    Near zero when the network works, so a rise shows an outage in the step's metrics.
+    """
+    outputs = [
+        str(item.get("output", ""))
+        for result in agent_results
+        for item in (result.get("response") or {}).get("output") or []
+        if isinstance(item, dict) and item.get("type") == "function_call_output"
+    ]
+    if not outputs:
+        return None
+    return sum(bool(_NETWORK_ERROR_RE.search(o)) for o in outputs) / len(outputs)
+
+
 def _per_agent_scalar_metrics(agent_name: str, agent_results: list[dict]) -> dict:
     """Stats of every scalar key in one agent's NeMo-Gym results.
 
@@ -1591,6 +1623,11 @@ def run_async_nemo_gym_rollout(
             per_agent_metrics.update(
                 _per_agent_scalar_metrics(agent_name, agent_results)
             )
+            network_error_rate = _network_error_rate(agent_results)
+            if network_error_rate is not None:
+                per_agent_metrics[f"{agent_name}/network_error_rate"] = (
+                    network_error_rate
+                )
 
             # Log the full result
             to_log = [[json.dumps(r, separators=((",", ":")))] for r in agent_results]
