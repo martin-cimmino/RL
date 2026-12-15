@@ -47,7 +47,7 @@ def squid():
     server = HTTPServer(("127.0.0.1", 0), _FakeSquid)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     _FakeSquid.mode = "up"
-    yield f"http://user:secret@127.0.0.1:{server.server_port}"
+    yield f"http://user:secret@127.0.0.1:{server.server_port}"  # pragma: allowlist secret
     server.shutdown()
     server.server_close()
 

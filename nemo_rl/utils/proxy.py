@@ -10,6 +10,7 @@ runtime_env from there.
 
 import logging
 import os
+import ssl
 import time
 import urllib.error
 import urllib.request
@@ -17,6 +18,27 @@ from typing import NotRequired, TypedDict
 from urllib.parse import urlsplit
 
 logger = logging.getLogger(__name__)
+
+
+def _https_context() -> ssl.SSLContext:
+    """A verifying SSL context that actually finds a CA bundle on this cluster.
+
+    [CUSTOM-PROXY-OUTBOUND-CHECK 2026-12-15] ssl.create_default_context() relies on
+    OpenSSL's compiled-in default paths (/etc/ssl/cert.pem here), which this cluster's
+    nodes don't reliably populate: a real side-by-side test showed curl (its own bundled/
+    system trust store) getting a clean 204 through a healthy proxy while bare urllib
+    failed every HTTPS URL with CERTIFICATE_VERIFY_FAILED, which check_proxy_outbound
+    would have reported as "no outbound access" on an otherwise-healthy proxy. certifi is
+    already a transitive dependency of this venv; fall back to the OpenSSL default only
+    if it's ever missing. Same fix as scripts/preflight-checks/check_proxy.py's own
+    _https_context, duplicated because that script must stay nemo_rl-import-free.
+    """
+    try:
+        import certifi
+
+        return ssl.create_default_context(cafile=certifi.where())
+    except ImportError:
+        return ssl.create_default_context()
 
 
 class ProxyConfig(TypedDict):
@@ -94,8 +116,15 @@ def check_proxy_outbound(
     key). It fails if the proxy cannot be reached, refuses the tunnel, or answers with an
     error of its own (Squid marks those with an X-Squid-Error header).
     """
+    # ProxyHandler.proxy_open() calls proxy_bypass(host) unconditionally, even with an
+    # explicit proxies dict -- an inherited no_proxy/NO_PROXY matching one of `urls` (or
+    # set to "*") would connect direct instead of through the proxy, silently passing this
+    # check via real internet instead of actually validating `proxy_url`.
+    os.environ.pop("no_proxy", None)
+    os.environ.pop("NO_PROXY", None)
     opener = urllib.request.build_opener(
-        urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})
+        urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}),
+        urllib.request.HTTPSHandler(context=_https_context()),
     )
     failures = []
     for url in urls:

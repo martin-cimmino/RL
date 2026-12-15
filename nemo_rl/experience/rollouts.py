@@ -1375,6 +1375,15 @@ def _per_agent_scalar_metrics(agent_name: str, agent_results: list[dict]) -> dic
     else. A key that holds only booleans is a flag: its rate counts results that lack it
     (Gym's Optional fields dump as None) as False, as the old all-results mean did. Any
     other key averages over the results that have it.
+
+    [CUSTOM-ENV-HEALTH 2026-12-15] `mask_sample` is also special-cased like the timeout
+    keys, counted over every result (not just `real_results`) and OR'd with
+    `rollout_timed_out`: a timed-out result carries no real trajectory, so it is exactly
+    as untrainable as a masked one. Without this, an agent whose rollouts in a step all
+    time out emits no `mask_sample/mean` key at all (excluded from `real_results`, so
+    `present` is empty), which made EnvHealthMonitor.check() blind to a 100%-timeout
+    step, and let one surviving unmasked result reset its streak counter to zero even
+    while the rest of the agent's capacity was timing out.
     """
     real_results = [r for r in agent_results if not rollout_timed_out(r)]
     metrics: dict = {}
@@ -1383,6 +1392,10 @@ def _per_agent_scalar_metrics(agent_name: str, agent_results: list[dict]) -> dic
     for key in dict.fromkeys(key for r in agent_results for key in r):
         if key in ROLLOUT_TIMEOUT_KEYS:
             values = [float(bool(r.get(key))) for r in agent_results]
+        elif key == "mask_sample":
+            values = [
+                float(bool(r.get(key)) or rollout_timed_out(r)) for r in agent_results
+            ]
         else:
             present = [
                 r[key]
