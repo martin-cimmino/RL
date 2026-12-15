@@ -73,13 +73,15 @@ def test_proxy_that_is_not_there():
         free.bind(("127.0.0.1", 0))
         port = free.getsockname()[1]
     failures = check_proxy_outbound(
-        f"http://user:secret@127.0.0.1:{port}", ["http://site.test/"], timeout=5
+        f"http://user:secret@127.0.0.1:{port}",  # pragma: allowlist secret
+        ["http://site.test/"],
+        timeout=5,
     )
     assert len(failures) == 1 and "secret" not in failures[0]
 
 
 def test_redact_proxy_url():
-    assert redact_proxy_url("http://user:secret@login13:13128") == "login13:13128"
+    assert redact_proxy_url("http://user:secret@login13:13128") == "login13:13128"  # pragma: allowlist secret
 
 
 def _config(**proxy):
