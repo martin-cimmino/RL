@@ -87,6 +87,7 @@ from nemo_rl.environments.nemo_gym import (
     get_nemo_gym_venv_dir,
 )
 from nemo_rl.experience.rollouts import (
+    UNTRAINABLE_RATE_KEY,
     EffortLevelsConfig,
     run_async_multi_turn_rollout,
     run_async_nemo_gym_rollout,
@@ -3730,12 +3731,13 @@ class EnvHealthMonitor:
     samples (e.g. brave_search when its pre-flight fails, swe_agents without an image), and
     training goes on with the other environments. Nobody noticed for 22 steps of
     edge-agenticv3-32node-1e-6 and 75 of edge-agenticv3.1-32node-1e-6 that the search
-    environment, half of the batch, had no working tools. If an agent's share of masked
-    samples stays at or above `max_masked_rate` for `patience_steps` steps in a row, check()
-    raises. A step without samples of an agent leaves its count unchanged.
+    environment, half of the batch, had no working tools. If an agent's share of masked or
+    timed-out samples (UNTRAINABLE_RATE_KEY) stays at or above `max_masked_rate` for
+    `patience_steps` steps in a row, check() raises. A step without samples of an agent
+    leaves its count unchanged.
     """
 
-    _MASK_RATE_SUFFIX = "/mask_sample/mean"
+    _MASK_RATE_SUFFIX = f"/{UNTRAINABLE_RATE_KEY}/mean"
 
     def __init__(self, config: EnvHealthConfig | None):
         self.config = config
@@ -3755,7 +3757,7 @@ class EnvHealthMonitor:
             if self._steps_over[agent] >= self.config.patience_steps:
                 raise RuntimeError(
                     f"Environment '{agent}' is not producing trainable samples: {rate:.0%} of them "
-                    f"were masked in this step, and at least {self.config.max_masked_rate:.0%} "
+                    f"were masked or timed out in this step, and at least {self.config.max_masked_rate:.0%} "
                     f"in each of the last {self._steps_over[agent]} steps. Its infrastructure is "
                     "probably down (forward proxy, container images, time limits): see the "
                     "mask_reason of its results and the environment's log. Set "

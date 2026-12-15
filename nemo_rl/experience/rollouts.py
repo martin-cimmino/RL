@@ -1331,6 +1331,10 @@ def _calculate_single_metric(
 ROLLOUT_TIMEOUT_KEYS: tuple[str, ...] = ("rollout_timed_out", "run_deadline_exceeded")
 
 
+# [CUSTOM-ENV-HEALTH 2026-12-15] Per-agent metric: the results that are masked or timed out.
+UNTRAINABLE_RATE_KEY = "masked_or_timed_out"
+
+
 def rollout_timed_out(full_result: dict) -> bool:
     """Whether a NeMo-Gym result is a rollout stopped for running past its time budget."""
     return any(bool(full_result.get(key)) for key in ROLLOUT_TIMEOUT_KEYS)
@@ -1376,14 +1380,11 @@ def _per_agent_scalar_metrics(agent_name: str, agent_results: list[dict]) -> dic
     (Gym's Optional fields dump as None) as False, as the old all-results mean did. Any
     other key averages over the results that have it.
 
-    [CUSTOM-ENV-HEALTH 2026-12-15] `mask_sample` is also special-cased like the timeout
-    keys, counted over every result (not just `real_results`) and OR'd with
-    `rollout_timed_out`: a timed-out result carries no real trajectory, so it is exactly
-    as untrainable as a masked one. Without this, an agent whose rollouts in a step all
-    time out emits no `mask_sample/mean` key at all (excluded from `real_results`, so
-    `present` is empty), which made EnvHealthMonitor.check() blind to a 100%-timeout
-    step, and let one surviving unmasked result reset its streak counter to zero even
-    while the rest of the agent's capacity was timing out.
+    [CUSTOM-ENV-HEALTH 2026-12-15] `UNTRAINABLE_RATE_KEY` adds the share of all results,
+    timed-out ones included, that are masked or timed out: what EnvHealthMonitor reads.
+    `mask_sample/mean` cannot serve there: it leaves the timed-out results out, so a step
+    whose rollouts all time out has no such key, and a single real unmasked result brings
+    it to 0 while the agent's other rollouts time out.
     """
     real_results = [r for r in agent_results if not rollout_timed_out(r)]
     metrics: dict = {}
@@ -1392,10 +1393,6 @@ def _per_agent_scalar_metrics(agent_name: str, agent_results: list[dict]) -> dic
     for key in dict.fromkeys(key for r in agent_results for key in r):
         if key in ROLLOUT_TIMEOUT_KEYS:
             values = [float(bool(r.get(key))) for r in agent_results]
-        elif key == "mask_sample":
-            values = [
-                float(bool(r.get(key)) or rollout_timed_out(r)) for r in agent_results
-            ]
         else:
             present = [
                 r[key]
@@ -1410,6 +1407,15 @@ def _per_agent_scalar_metrics(agent_name: str, agent_results: list[dict]) -> dic
             metrics.update(
                 _calculate_single_metric(values, len(values), f"{agent_name}/{key}")
             )
+    untrainable = [
+        float(bool(r.get("mask_sample")) or rollout_timed_out(r)) for r in agent_results
+    ]
+    if untrainable:
+        metrics.update(
+            _calculate_single_metric(
+                untrainable, len(untrainable), f"{agent_name}/{UNTRAINABLE_RATE_KEY}"
+            )
+        )
     return metrics
 
 

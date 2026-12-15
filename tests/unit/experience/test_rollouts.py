@@ -40,6 +40,7 @@ from nemo_rl.environments.games.sliding_puzzle import (
 from nemo_rl.experience.interfaces import Completion, PromptGroupRecord
 from nemo_rl.experience.rollout_manager import RolloutManager
 from nemo_rl.experience.rollouts import (
+    UNTRAINABLE_RATE_KEY,
     _calculate_single_metric,
     _network_error_rate,
     _per_agent_scalar_metrics,
@@ -185,6 +186,20 @@ class TestPerAgentScalarMetrics:
         m = _per_agent_scalar_metrics("a", results)
         assert m["a/rollout_timed_out/mean"] == 1.0
         assert "a/reward/mean" not in m
+
+    def test_untrainable_rate_counts_masked_and_timed_out_results(self):
+        m = _per_agent_scalar_metrics("a", self._results())
+        assert m[f"a/{UNTRAINABLE_RATE_KEY}/mean"] == pytest.approx(2 / 5)
+        results = self._results() + [{"reward": 0.0, "mask_sample": True}]
+        m = _per_agent_scalar_metrics("a", results)
+        assert m[f"a/{UNTRAINABLE_RATE_KEY}/mean"] == pytest.approx(3 / 6)
+        assert m["a/mask_sample/mean"] == pytest.approx(1 / 4)
+
+    def test_untrainable_rate_is_reported_when_all_timed_out(self):
+        results = [{"reward": 0.0, "mask_sample": True, "rollout_timed_out": True}] * 3
+        m = _per_agent_scalar_metrics("a", results)
+        assert m[f"a/{UNTRAINABLE_RATE_KEY}/mean"] == 1.0
+        assert "a/mask_sample/mean" not in m
 
 
 class _DummyTokenizer:
