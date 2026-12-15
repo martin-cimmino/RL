@@ -119,34 +119,43 @@ def check_proxy_outbound(
     # ProxyHandler.proxy_open() calls proxy_bypass(host) unconditionally, even with an
     # explicit proxies dict -- an inherited no_proxy/NO_PROXY matching one of `urls` (or
     # set to "*") would connect direct instead of through the proxy, silently passing this
-    # check via real internet instead of actually validating `proxy_url`.
-    os.environ.pop("no_proxy", None)
-    os.environ.pop("NO_PROXY", None)
-    opener = urllib.request.build_opener(
-        urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}),
-        urllib.request.HTTPSHandler(context=_https_context()),
-    )
-    failures = []
-    for url in urls:
-        request = urllib.request.Request(
-            url, headers={"User-Agent": "nemo-rl-proxy-check"}
+    # check via real internet instead of actually validating `proxy_url`. Cleared only for
+    # the duration of this check and restored below: this process keeps running afterward
+    # (maybe_enable_proxy calls this before Ray actor creation), and maybe_enable_proxy's
+    # own NO_PROXY/no_proxy exemptions (see _NO_PROXY_EXEMPTIONS above) must survive past
+    # this call or NemoGym's 0.0.0.0 head-server liveness poll hangs forever, exactly as
+    # that comment describes.
+    saved_no_proxy = {var: os.environ.pop(var, None) for var in ("no_proxy", "NO_PROXY")}
+    try:
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}),
+            urllib.request.HTTPSHandler(context=_https_context()),
         )
-        try:
-            opener.open(request, timeout=timeout).close()
-            continue
-        except urllib.error.HTTPError as e:
-            squid_error = e.headers.get("X-Squid-Error")
-            if not squid_error:
-                continue  # the site answered
-            reason = f"the proxy answered {e.code} ({squid_error})"
-        except urllib.error.URLError as e:
-            reason = str(e.reason)
-        except OSError as e:  # e.g. a timeout while reading
-            reason = str(e) or type(e).__name__
-        # A proxy URL can carry credentials: keep it out of logs and errors.
-        reason = reason.replace(proxy_url, redact_proxy_url(proxy_url))
-        failures.append(f"{url}: {reason}")
-    return failures
+        failures = []
+        for url in urls:
+            request = urllib.request.Request(
+                url, headers={"User-Agent": "nemo-rl-proxy-check"}
+            )
+            try:
+                opener.open(request, timeout=timeout).close()
+                continue
+            except urllib.error.HTTPError as e:
+                squid_error = e.headers.get("X-Squid-Error")
+                if not squid_error:
+                    continue  # the site answered
+                reason = f"the proxy answered {e.code} ({squid_error})"
+            except urllib.error.URLError as e:
+                reason = str(e.reason)
+            except OSError as e:  # e.g. a timeout while reading
+                reason = str(e) or type(e).__name__
+            # A proxy URL can carry credentials: keep it out of logs and errors.
+            reason = reason.replace(proxy_url, redact_proxy_url(proxy_url))
+            failures.append(f"{url}: {reason}")
+        return failures
+    finally:
+        for var, value in saved_no_proxy.items():
+            if value is not None:
+                os.environ[var] = value
 
 
 def require_proxy_outbound(proxy_url: str, proxy_config: ProxyConfig) -> None:
