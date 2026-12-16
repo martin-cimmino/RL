@@ -40,7 +40,9 @@ from nemo_rl.environments.games.sliding_puzzle import (
 from nemo_rl.experience.interfaces import Completion, PromptGroupRecord
 from nemo_rl.experience.rollout_manager import RolloutManager
 from nemo_rl.experience.rollouts import (
+    UNTRAINABLE_RATE_KEY,
     _calculate_single_metric,
+    _network_error_rate,
     _per_agent_scalar_metrics,
     generate_responses_async,
     run_async_multi_turn_rollout,
@@ -105,6 +107,37 @@ class TestCalculateSingleMetric:
         assert result["test/stddev"] == 0.0
 
 
+class TestNetworkErrorRate:
+    """[CUSTOM-ENV-HEALTH] Share of an agent's tool outputs that report a network failure."""
+
+    @staticmethod
+    def _result(*outputs):
+        items = [{"type": "function_call", "name": "search"}]
+        items += [{"type": "function_call_output", "output": o} for o in outputs]
+        return {"reward": 0.0, "response": {"output": items}}
+
+    def test_counts_outputs_that_report_a_network_failure(self):
+        results = [
+            self._result(
+                '{"search_results":"Error: fetch failed"}',
+                '{"page_content":"Error: could not resolve or connect to host \'a.org\'"}',
+            ),
+            self._result("pip._vendor.urllib3: ProxyError('Cannot connect to proxy.')"),
+            self._result('{"search_results":"1. Saarbrücken ..."}'),
+        ]
+        assert _network_error_rate(results) == pytest.approx(3 / 4)
+
+    def test_working_tools(self):
+        assert (
+            _network_error_rate([self._result("ok", "Error: HTTP 404 Not Found")])
+            == 0.0
+        )
+
+    def test_no_tool_output(self):
+        placeholder = {"reward": 0.0, "mask_sample": True, "response": {"output": []}}
+        assert _network_error_rate([placeholder, {"reward": 1.0}]) is None
+
+
 class TestPerAgentScalarMetrics:
     """Per-agent stats of NeMo-Gym results, with timed-out placeholders set apart."""
 
@@ -153,6 +186,20 @@ class TestPerAgentScalarMetrics:
         m = _per_agent_scalar_metrics("a", results)
         assert m["a/rollout_timed_out/mean"] == 1.0
         assert "a/reward/mean" not in m
+
+    def test_untrainable_rate_counts_masked_and_timed_out_results(self):
+        m = _per_agent_scalar_metrics("a", self._results())
+        assert m[f"a/{UNTRAINABLE_RATE_KEY}/mean"] == pytest.approx(2 / 5)
+        results = self._results() + [{"reward": 0.0, "mask_sample": True}]
+        m = _per_agent_scalar_metrics("a", results)
+        assert m[f"a/{UNTRAINABLE_RATE_KEY}/mean"] == pytest.approx(3 / 6)
+        assert m["a/mask_sample/mean"] == pytest.approx(1 / 4)
+
+    def test_untrainable_rate_is_reported_when_all_timed_out(self):
+        results = [{"reward": 0.0, "mask_sample": True, "rollout_timed_out": True}] * 3
+        m = _per_agent_scalar_metrics("a", results)
+        assert m[f"a/{UNTRAINABLE_RATE_KEY}/mean"] == 1.0
+        assert "a/mask_sample/mean" not in m
 
 
 class _DummyTokenizer:

@@ -19,6 +19,7 @@ import asyncio
 import copy
 import json
 import math
+import re
 import statistics
 import warnings
 from collections import defaultdict
@@ -1330,9 +1331,44 @@ def _calculate_single_metric(
 ROLLOUT_TIMEOUT_KEYS: tuple[str, ...] = ("rollout_timed_out", "run_deadline_exceeded")
 
 
+# [CUSTOM-ENV-HEALTH 2026-12-15] Per-agent metric: the results that are masked or timed out.
+UNTRAINABLE_RATE_KEY = "masked_or_timed_out"
+
+
 def rollout_timed_out(full_result: dict) -> bool:
     """Whether a NeMo-Gym result is a rollout stopped for running past its time budget."""
     return any(bool(full_result.get(key)) for key in ROLLOUT_TIMEOUT_KEYS)
+
+
+# [CUSTOM-ENV-HEALTH 2026-12-14] What tools print when the network or the forward proxy is down
+# (the texts seen in the rollouts of edge-agenticv3.1-32node-1e-6).
+_NETWORK_ERROR_RE = re.compile(
+    "fetch failed"
+    "|ProxyError"
+    "|Tunnel connection failed"
+    "|could not resolve or connect to host"
+    "|Temporary failure in name resolution"
+    "|Could not resolve host"
+    "|Network is unreachable"
+)
+
+
+def _network_error_rate(agent_results: list[dict]) -> float | None:
+    """Share of an agent's tool outputs that report a network failure; None without tool outputs.
+
+    [CUSTOM-ENV-HEALTH 2026-12-14] Not masked and not scored anywhere: a `pip install` that
+    fails in a SWE rollout, or a page that does not load, looks like any other tool output.
+    Near zero when the network works, so a rise shows an outage in the step's metrics.
+    """
+    outputs = [
+        str(item.get("output", ""))
+        for result in agent_results
+        for item in (result.get("response") or {}).get("output") or []
+        if isinstance(item, dict) and item.get("type") == "function_call_output"
+    ]
+    if not outputs:
+        return None
+    return sum(bool(_NETWORK_ERROR_RE.search(o)) for o in outputs) / len(outputs)
 
 
 def _per_agent_scalar_metrics(agent_name: str, agent_results: list[dict]) -> dict:
@@ -1343,6 +1379,12 @@ def _per_agent_scalar_metrics(agent_name: str, agent_results: list[dict]) -> dic
     else. A key that holds only booleans is a flag: its rate counts results that lack it
     (Gym's Optional fields dump as None) as False, as the old all-results mean did. Any
     other key averages over the results that have it.
+
+    [CUSTOM-ENV-HEALTH 2026-12-15] `UNTRAINABLE_RATE_KEY` adds the share of all results,
+    timed-out ones included, that are masked or timed out: what EnvHealthMonitor reads.
+    `mask_sample/mean` cannot serve there: it leaves the timed-out results out, so a step
+    whose rollouts all time out has no such key, and a single real unmasked result brings
+    it to 0 while the agent's other rollouts time out.
     """
     real_results = [r for r in agent_results if not rollout_timed_out(r)]
     metrics: dict = {}
@@ -1365,6 +1407,15 @@ def _per_agent_scalar_metrics(agent_name: str, agent_results: list[dict]) -> dic
             metrics.update(
                 _calculate_single_metric(values, len(values), f"{agent_name}/{key}")
             )
+    untrainable = [
+        float(bool(r.get("mask_sample")) or rollout_timed_out(r)) for r in agent_results
+    ]
+    if untrainable:
+        metrics.update(
+            _calculate_single_metric(
+                untrainable, len(untrainable), f"{agent_name}/{UNTRAINABLE_RATE_KEY}"
+            )
+        )
     return metrics
 
 
@@ -1591,6 +1642,11 @@ def run_async_nemo_gym_rollout(
             per_agent_metrics.update(
                 _per_agent_scalar_metrics(agent_name, agent_results)
             )
+            network_error_rate = _network_error_rate(agent_results)
+            if network_error_rate is not None:
+                per_agent_metrics[f"{agent_name}/network_error_rate"] = (
+                    network_error_rate
+                )
 
             # Log the full result
             to_log = [[json.dumps(r, separators=((",", ":")))] for r in agent_results]
