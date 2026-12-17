@@ -43,6 +43,7 @@ from nemo_rl.models.generation.vllm.vllm_worker import (
 )
 from nemo_rl.models.generation.vllm.vllm_worker_async import (
     VllmAsyncGenerationWorkerImpl,
+    _drop_tool_calls_in_unclosed_thinking,
     _replace_prefix_tokens,
     _tool_call_start_token_id,
     _warn_on_tool_call_count_mismatch,
@@ -442,6 +443,47 @@ def test_warn_on_tool_call_count_mismatch(caplog):
         _warn_on_tool_call_count_mismatch(response, final_res, 7)
     assert len(caplog.records) == 1
     assert "choice 1: generated 5 call-start tokens, parsed 1 tool calls" in caplog.text
+
+
+@pytest.mark.parametrize("include_reasoning", [True, False])
+def test_drop_tool_calls_in_unclosed_thinking(caplog, include_reasoning):
+    # 9 = `</think>`. Choice 0 closes its thinking, choice 1 does not.
+    def make(index, token_ids, text):
+        output = types.SimpleNamespace(
+            index=index, token_ids=token_ids, text=text, finish_reason="stop"
+        )
+        message = types.SimpleNamespace(
+            reasoning="r", content="c", tool_calls=[object()]
+        )
+        choice = types.SimpleNamespace(
+            index=index, message=message, finish_reason="tool_calls"
+        )
+        return output, choice
+
+    (closed_out, closed_choice), (open_out, open_choice) = (
+        make(0, [1, 9, 7], "r</think><tool_call>x</tool_call>"),
+        make(1, [1, 7], "<think>r<tool_call>x</tool_call>"),
+    )
+    final_res = types.SimpleNamespace(outputs=[closed_out, open_out])
+    response = types.SimpleNamespace(
+        id="chatcmpl-x", choices=[closed_choice, open_choice]
+    )
+
+    with caplog.at_level("WARNING"):
+        _drop_tool_calls_in_unclosed_thinking(
+            response, final_res, "<think>", 9, include_reasoning
+        )
+
+    assert len(closed_choice.message.tool_calls) == 1
+    assert closed_choice.finish_reason == "tool_calls"
+    assert open_choice.message.tool_calls == []
+    assert open_choice.message.content is None
+    assert open_choice.message.reasoning == (
+        "r<tool_call>x</tool_call>" if include_reasoning else None
+    )
+    assert open_choice.finish_reason == "stop"
+    assert len(caplog.records) == 1
+    assert "choice 1: dropped 1 tool calls" in caplog.text
 
 
 @pytest.mark.parametrize("tool_parser_name", ["hermes", "qwen3_xml", "qwen3_coder"])

@@ -252,6 +252,44 @@ def _warn_on_tool_call_count_mismatch(
             )
 
 
+def _drop_tool_calls_in_unclosed_thinking(
+    response,
+    final_res,
+    think_start_token: str,
+    think_end_token_id: int,
+    include_reasoning: bool,
+) -> None:
+    """[CUSTOM] Turn a choice that never closed its thinking into reasoning only.
+
+    vLLM's qwen3 reasoning parser treats `<tool_call>` as an implicit end of thinking
+    when `</think>` is missing, so those calls get executed. We don't want to reward
+    that format: the whole text goes back to reasoning and no tool runs, as before
+    skip_special_tokens was forced to False. Checked on token ids, not on text.
+    """
+    outputs = {output.index: output for output in final_res.outputs}
+    for choice in response.choices:
+        output = outputs.get(choice.index)
+        if (
+            output is None
+            or not choice.message.tool_calls
+            or think_end_token_id in output.token_ids
+        ):
+            continue
+        LOGGER.warning(
+            f"Tool calls in unclosed thinking in response {response.id} choice "
+            f"{choice.index}: dropped "
+            f"{len(choice.message.tool_calls)} tool calls, the whole output is "
+            "returned as reasoning."
+        )
+        # Strip a generated start tag, as the reasoning parser does.
+        text_parts = output.text.partition(think_start_token)
+        text = text_parts[2] if text_parts[1] else text_parts[0]
+        choice.message.reasoning = text if include_reasoning else None
+        choice.message.content = None
+        choice.message.tool_calls = []
+        choice.finish_reason = output.finish_reason or "stop"
+
+
 class VllmAsyncGenerationWorkerImpl(BaseVllmGenerationWorker):
     def __init__(
         self,
@@ -598,6 +636,25 @@ class VllmAsyncGenerationWorkerImpl(BaseVllmGenerationWorker):
                     f"Tool parser {tool_parser_name!r} has no call-start token in the "
                     "vocabulary: the tool-call count check is disabled."
                 )
+        # [CUSTOM] Used by _drop_tool_calls_in_unclosed_thinking; None disables it.
+        think_start_token = None
+        think_end_token_id = None
+        reasoning_parser_name = (
+            self.cfg["vllm_cfg"]
+            .get("http_server_serving_chat_kwargs", {})
+            .get("reasoning_parser")
+        )
+        if reasoning_parser_name:
+            reasoning_parser = ReasoningParserManager.get_reasoning_parser(
+                reasoning_parser_name
+            )(engine_client.renderer.tokenizer)
+            think_start_token = getattr(reasoning_parser, "start_token", None)
+            think_end_token_id = getattr(reasoning_parser, "end_token_id", None)
+            if think_start_token is None or think_end_token_id is None:
+                LOGGER.warning(
+                    f"Reasoning parser {reasoning_parser_name!r} has no start/end "
+                    "token: tool calls in unclosed thinking are not dropped."
+                )
         base_model_paths = [
             BaseModelPath(
                 name=model_config.served_model_name, model_path=model_config.model
@@ -847,6 +904,26 @@ class VllmAsyncGenerationWorkerImpl(BaseVllmGenerationWorker):
                 ):
                     _warn_on_tool_call_count_mismatch(
                         response, final_res, tool_call_start_token_id
+                    )
+                # [CUSTOM] After the count check, which compares the parser with the
+                # generated tokens. With thinking disabled the template closes
+                # `</think>` in the prompt, so the generation never contains it.
+                if (
+                    think_end_token_id is not None
+                    and request.tools
+                    and request.tool_choice == "auto"
+                    and isinstance(response, ChatCompletionResponse)
+                    and final_res is not None
+                    and self._effective_chat_template_kwargs(request).get(
+                        "enable_thinking", True
+                    )
+                ):
+                    _drop_tool_calls_in_unclosed_thinking(
+                        response,
+                        final_res,
+                        think_start_token,
+                        think_end_token_id,
+                        request.include_reasoning,
                     )
                 if (
                     not worker_self._return_routed_experts_enabled()
