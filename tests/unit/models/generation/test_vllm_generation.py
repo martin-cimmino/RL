@@ -19,8 +19,10 @@ import sys
 import types
 from copy import deepcopy
 from pathlib import Path
+from typing import Any, Optional
 from unittest.mock import MagicMock
 
+import pydantic
 import pytest
 import ray
 import requests
@@ -42,6 +44,8 @@ from nemo_rl.models.generation.vllm.vllm_worker import (
 from nemo_rl.models.generation.vllm.vllm_worker_async import (
     VllmAsyncGenerationWorkerImpl,
     _replace_prefix_tokens,
+    _tool_call_start_token_id,
+    _warn_on_tool_call_count_mismatch,
 )
 from nemo_rl.models.policy import LoRAConfig, PolicyConfig
 from nemo_rl.models.policy.lm_policy import Policy
@@ -283,6 +287,9 @@ def _install_fake_vllm_openai_modules(monkeypatch):
     )
     make_module("vllm.exceptions", VLLMValidationError=VLLMValidationError)
     make_module(
+        "vllm.entrypoints.chat_utils", load_chat_template=lambda template: template
+    )
+    make_module(
         "vllm.reasoning.abs_reasoning_parsers",
         ReasoningParserManager=ReasoningParserManager,
     )
@@ -342,6 +349,142 @@ def test_vllm_async_http_server_loads_reasoning_parser_plugin(monkeypatch):
     assert openai_serving_chat.instances[0].kwargs["reasoning_parser"] == "nano_v3"
     # make sure that the config attribute does not leak into `http_server_serving_chat_kwargs`
     assert "reasoning_parser_plugin" not in openai_serving_chat.instances[0].kwargs
+
+
+class _FakeChatRequest(pydantic.BaseModel):
+    top_k: Optional[int] = None
+    temperature: Optional[float] = None
+    top_p: Optional[float] = None
+    tools: Optional[list] = None
+    tool_choice: Optional[Any] = None
+    skip_special_tokens: bool = True
+
+
+_FAKE_TOOL = {"type": "function", "function": {"name": "add", "parameters": {}}}
+
+
+@pytest.mark.parametrize(
+    "request_kwargs, expected_skip",
+    [
+        ({"tools": [_FAKE_TOOL]}, False),
+        ({"tools": [_FAKE_TOOL], "tool_choice": "auto"}, False),
+        # No tools, or tools disabled: the request is left as it is.
+        ({}, True),
+        ({"tools": []}, True),
+        ({"tools": [_FAKE_TOOL], "tool_choice": "none"}, True),
+        # Forced even when the client sets it.
+        ({"tools": [_FAKE_TOOL], "skip_special_tokens": True}, False),
+    ],
+)
+def test_vllm_async_http_server_keeps_special_tokens_for_tools(
+    monkeypatch, caplog, request_kwargs, expected_skip
+):
+    import asyncio
+
+    _, _, openai_serving_chat = _install_fake_vllm_openai_modules(monkeypatch)
+    error_response_cls = sys.modules[
+        "vllm.entrypoints.openai.engine.protocol"
+    ].ErrorResponse
+
+    worker = VllmAsyncGenerationWorkerImpl.__new__(VllmAsyncGenerationWorkerImpl)
+    worker.cfg = {
+        "temperature": 1.0,
+        "top_p": 1.0,
+        "vllm_cfg": {"http_server_serving_chat_kwargs": {}},
+    }
+    worker.llm = MagicMock(model_config="model-config", renderer="renderer")
+    model_config = MagicMock(served_model_name="served-model", model="model-path")
+    worker.llm_async_engine_args = MagicMock()
+    worker.llm_async_engine_args.create_model_config.return_value = model_config
+
+    app = _FakeFastAPIApp()
+    worker._setup_vllm_openai_api_server(app)
+    create_chat_completion = dict(app.routes)["/v1/chat/completions"]
+
+    seen = []
+
+    async def fake_create_chat_completion(request, raw_request):
+        seen.append(request.skip_special_tokens)
+        response = error_response_cls()
+        response.model_dump = lambda: {}
+        response.error = types.SimpleNamespace(code=400)
+        return response
+
+    openai_serving_chat.instances[
+        -1
+    ].create_chat_completion = fake_create_chat_completion
+
+    with caplog.at_level("WARNING"):
+        asyncio.run(create_chat_completion(_FakeChatRequest(**request_kwargs), None))
+    assert seen == [expected_skip]
+    # The override of an explicit client value is logged.
+    client_overridden = request_kwargs.get("skip_special_tokens") is True
+    assert ("overridden to False" in caplog.text) is client_overridden
+
+
+def test_warn_on_tool_call_count_mismatch(caplog):
+    def make(index, token_ids, num_parsed):
+        output = types.SimpleNamespace(index=index, token_ids=token_ids)
+        choice = types.SimpleNamespace(
+            index=index,
+            message=types.SimpleNamespace(tool_calls=[object()] * num_parsed),
+        )
+        return output, choice
+
+    (ok_out, ok_choice), (bad_out, bad_choice) = (
+        make(0, [7, 1, 7], 2),
+        make(1, [7, 7, 7, 7, 7], 1),
+    )
+    final_res = types.SimpleNamespace(outputs=[ok_out, bad_out])
+    response = types.SimpleNamespace(id="chatcmpl-x", choices=[ok_choice, bad_choice])
+
+    with caplog.at_level("WARNING"):
+        _warn_on_tool_call_count_mismatch(response, final_res, 7)
+    assert len(caplog.records) == 1
+    assert "choice 1: generated 5 call-start tokens, parsed 1 tool calls" in caplog.text
+
+
+@pytest.mark.parametrize("tool_parser_name", ["hermes", "qwen3_xml", "qwen3_coder"])
+def test_tool_call_start_token_id_reads_the_parser(tool_parser_name):
+    pytest.importorskip("vllm.tool_parsers.abstract_tool_parser")
+    tokenizer = MagicMock()
+    tokenizer.get_vocab.return_value = {"<tool_call>": 115260, "</tool_call>": 115261}
+    assert _tool_call_start_token_id(tool_parser_name, tokenizer) == 115260
+
+
+# Text after `</think>` of a real DomynEdge math rollout: one turn with 5 parallel
+# tool calls. `<tool_call>`/`</tool_call>` are special tokens in that tokenizer, so
+# with vLLM's default `skip_special_tokens=True` the parser sees only the second
+# string.
+_FIVE_CALLS = [
+    ("add", "a", "2", "b", "2"),
+    ("log", "a", "5", "base", "5"),
+    ("add", "a", "8", "b", "5"),
+    ("return_constant", "a", "5", None, None),
+    ("divide", "a", "4", "b", "3"),
+]
+
+
+def _five_calls_text(with_tags: bool) -> str:
+    blocks = []
+    for name, p1, v1, p2, v2 in _FIVE_CALLS:
+        body = f"<function={name}>\n<parameter={p1}>\n{v1}\n</parameter>\n"
+        if p2 is not None:
+            body += f"<parameter={p2}>\n{v2}\n</parameter>\n"
+        body += "</function>"
+        blocks.append(f"<tool_call>\n{body}\n</tool_call>" if with_tags else body)
+    return "\n\n" + "\n".join(blocks)
+
+
+@pytest.mark.parametrize("with_tags, expected_num_calls", [(True, 5), (False, 1)])
+def test_qwen3_xml_parser_needs_tool_call_tags(with_tags, expected_num_calls):
+    parser_module = pytest.importorskip("vllm.tool_parsers.qwen3xml_tool_parser")
+    parser = parser_module.Qwen3XMLToolParser(MagicMock(), tools=None)
+    result = parser.extract_tool_calls(_five_calls_text(with_tags), request=None)
+    names = [call.function.name for call in result.tool_calls]
+    assert len(names) == expected_num_calls
+    if with_tags:
+        assert names == [call[0] for call in _FIVE_CALLS]
 
 
 def test_nano_v3_reasoning_parser_swaps_reasoning_when_thinking_disabled(
