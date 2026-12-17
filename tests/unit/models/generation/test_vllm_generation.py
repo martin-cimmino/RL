@@ -442,6 +442,7 @@ def test_warn_on_tool_call_count_mismatch(caplog, end_token_id, warned_choices):
         make(1, [7, 8] * 5, 1),  # five calls, one parsed
         make(2, [7, 1, 8, 1, 8], 1),  # `</tool_call>` inside the argument
         make(3, [7, 1, 8, 7, 1], 2, "length"),  # last call cut by max_tokens
+        make(4, [7, 1, 1, 8], 2),  # two functions in one `<tool_call>`, split
     ]
     final_res = types.SimpleNamespace(outputs=[output for output, _ in pairs])
     response = types.SimpleNamespace(

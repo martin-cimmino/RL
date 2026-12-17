@@ -242,10 +242,12 @@ def _warn_on_tool_call_count_mismatch(
     tool_call_start_token_id: int,
     tool_call_end_token_id: Optional[int],
 ) -> None:
-    """[CUSTOM] Warn when parsed tool calls differ from generated call-start/end tokens.
+    """[CUSTOM] Warn when fewer tool calls are parsed than call-start/end tokens generated.
 
     Lost tool calls (only the first call of a turn executed) went unnoticed for a whole
-    training run. Counts token ids, so it works whatever `skip_special_tokens` is. The
+    training run. Counts token ids, so it works whatever `skip_special_tokens` is. More
+    calls than tags is not a loss (qwen3_coder splits two `<function=...>` blocks
+    inside one `<tool_call>` into two valid calls), so it is not reported. The
     end tokens catch a literal `</tool_call>` inside an argument, which cuts the call
     without changing the number of calls. They are not checked on truncated outputs,
     whose last call may be parsed without its end tag.
@@ -262,7 +264,7 @@ def _warn_on_tool_call_count_mismatch(
             tool_call_end_token_id is not None and output.finish_reason != "length"
         )
         num_ends = token_ids.count(tool_call_end_token_id) if check_ends else None
-        if num_starts != num_parsed or (check_ends and num_ends != num_parsed):
+        if num_parsed < num_starts or (check_ends and num_parsed < num_ends):
             LOGGER.warning(
                 f"Tool-call count mismatch in response {response.id} choice "
                 f"{choice.index}: generated {num_starts} call-start tokens"
