@@ -45,7 +45,8 @@ from nemo_rl.models.generation.vllm.vllm_worker_async import (
     VllmAsyncGenerationWorkerImpl,
     _drop_tool_calls_in_unclosed_thinking,
     _replace_prefix_tokens,
-    _tool_call_start_token_id,
+    _tool_call_token_ids,
+    _warn_on_invalid_tool_call_arguments,
     _warn_on_tool_call_count_mismatch,
 )
 from nemo_rl.models.policy import LoRAConfig, PolicyConfig
@@ -423,26 +424,72 @@ def test_vllm_async_http_server_keeps_special_tokens_for_tools(
     assert ("overridden to False" in caplog.text) is client_overridden
 
 
-def test_warn_on_tool_call_count_mismatch(caplog):
-    def make(index, token_ids, num_parsed):
-        output = types.SimpleNamespace(index=index, token_ids=token_ids)
+@pytest.mark.parametrize("end_token_id, warned_choices", [(8, [1, 2]), (None, [1])])
+def test_warn_on_tool_call_count_mismatch(caplog, end_token_id, warned_choices):
+    # 7 = `<tool_call>`, 8 = `</tool_call>`, 1 = any other token.
+    def make(index, token_ids, num_parsed, finish_reason="stop"):
+        output = types.SimpleNamespace(
+            index=index, token_ids=token_ids, finish_reason=finish_reason
+        )
         choice = types.SimpleNamespace(
             index=index,
             message=types.SimpleNamespace(tool_calls=[object()] * num_parsed),
         )
         return output, choice
 
-    (ok_out, ok_choice), (bad_out, bad_choice) = (
-        make(0, [7, 1, 7], 2),
-        make(1, [7, 7, 7, 7, 7], 1),
+    pairs = [
+        make(0, [7, 1, 8, 7, 1, 8], 2),  # two calls, both parsed
+        make(1, [7, 8] * 5, 1),  # five calls, one parsed
+        make(2, [7, 1, 8, 1, 8], 1),  # `</tool_call>` inside the argument
+        make(3, [7, 1, 8, 7, 1], 2, "length"),  # last call cut by max_tokens
+    ]
+    final_res = types.SimpleNamespace(outputs=[output for output, _ in pairs])
+    response = types.SimpleNamespace(
+        id="chatcmpl-x", choices=[choice for _, choice in pairs]
     )
-    final_res = types.SimpleNamespace(outputs=[ok_out, bad_out])
-    response = types.SimpleNamespace(id="chatcmpl-x", choices=[ok_choice, bad_choice])
 
     with caplog.at_level("WARNING"):
-        _warn_on_tool_call_count_mismatch(response, final_res, 7)
+        _warn_on_tool_call_count_mismatch(response, final_res, 7, end_token_id)
+    assert [
+        int(record.getMessage().split(" choice ")[1].split(":")[0])
+        for record in caplog.records
+    ] == warned_choices
+    if end_token_id is None:
+        assert "choice 1: generated 5 call-start tokens, parsed 1" in caplog.text
+    else:
+        assert "choice 2: generated 1 call-start tokens and 2 call-end tokens" in (
+            caplog.text
+        )
+
+
+def test_warn_on_invalid_tool_call_arguments(caplog):
+    def call(name, arguments):
+        return types.SimpleNamespace(
+            function=types.SimpleNamespace(name=name, arguments=arguments)
+        )
+
+    response = types.SimpleNamespace(
+        id="chatcmpl-x",
+        choices=[
+            types.SimpleNamespace(
+                index=0,
+                message=types.SimpleNamespace(
+                    tool_calls=[
+                        call("add", '{"a": "1"}'),
+                        call("log", '{"a": "1"}}, "x": "2"}'),
+                    ]
+                ),
+            ),
+            types.SimpleNamespace(
+                index=1, message=types.SimpleNamespace(tool_calls=[])
+            ),
+        ],
+    )
+
+    with caplog.at_level("WARNING"):
+        _warn_on_invalid_tool_call_arguments(response)
     assert len(caplog.records) == 1
-    assert "choice 1: generated 5 call-start tokens, parsed 1 tool calls" in caplog.text
+    assert "choice 0, tool call 'log'" in caplog.text
 
 
 @pytest.mark.parametrize("include_reasoning", [True, False])
@@ -487,11 +534,11 @@ def test_drop_tool_calls_in_unclosed_thinking(caplog, include_reasoning):
 
 
 @pytest.mark.parametrize("tool_parser_name", ["hermes", "qwen3_xml", "qwen3_coder"])
-def test_tool_call_start_token_id_reads_the_parser(tool_parser_name):
+def test_tool_call_token_ids_read_the_parser(tool_parser_name):
     pytest.importorskip("vllm.tool_parsers.abstract_tool_parser")
     tokenizer = MagicMock()
     tokenizer.get_vocab.return_value = {"<tool_call>": 115260, "</tool_call>": 115261}
-    assert _tool_call_start_token_id(tool_parser_name, tokenizer) == 115260
+    assert _tool_call_token_ids(tool_parser_name, tokenizer) == (115260, 115261)
 
 
 # Text after `</think>` of a real DomynEdge math rollout: one turn with 5 parallel
@@ -527,6 +574,46 @@ def test_qwen3_xml_parser_needs_tool_call_tags(with_tags, expected_num_calls):
     assert len(names) == expected_num_calls
     if with_tags:
         assert names == [call[0] for call in _FIVE_CALLS]
+
+
+# Two `<function=...>` blocks inside one `<tool_call>`: a formatting error.
+_TWO_FUNCTIONS_ONE_TAG = (
+    "<tool_call>\n"
+    "<function=add>\n<parameter=a>\n1\n</parameter>\n</function>\n"
+    "<function=log>\n<parameter=x>\n2\n</parameter>\n</function>\n"
+    "</tool_call>"
+)
+
+
+def test_qwen3_xml_parser_merges_two_functions_in_one_tool_call(caplog):
+    # qwen3_xml merges them into one call with invalid JSON arguments. The count
+    # check can't see it (one call-start token, one call), the JSON check does.
+    parser_module = pytest.importorskip("vllm.tool_parsers.qwen3xml_tool_parser")
+    parser = parser_module.Qwen3XMLToolParser(MagicMock(), tools=None)
+    result = parser.extract_tool_calls(_TWO_FUNCTIONS_ONE_TAG, request=None)
+    assert len(result.tool_calls) == 1
+    response = types.SimpleNamespace(
+        id="chatcmpl-x",
+        choices=[
+            types.SimpleNamespace(
+                index=0, message=types.SimpleNamespace(tool_calls=result.tool_calls)
+            )
+        ],
+    )
+    with caplog.at_level("WARNING"):
+        _warn_on_invalid_tool_call_arguments(response)
+    assert "Invalid JSON arguments" in caplog.text
+
+
+def test_qwen3_coder_parser_splits_two_functions_in_one_tool_call():
+    parser_module = pytest.importorskip("vllm.tool_parsers.qwen3coder_tool_parser")
+    tokenizer = MagicMock()
+    tokenizer.get_vocab.return_value = {"<tool_call>": 115260, "</tool_call>": 115261}
+    parser = parser_module.Qwen3CoderToolParser(tokenizer, tools=None)
+    result = parser.extract_tool_calls(_TWO_FUNCTIONS_ONE_TAG, request=None)
+    assert [call.function.name for call in result.tool_calls] == ["add", "log"]
+    for call in result.tool_calls:
+        json.loads(call.function.arguments)
 
 
 def test_nano_v3_reasoning_parser_swaps_reasoning_when_thinking_disabled(

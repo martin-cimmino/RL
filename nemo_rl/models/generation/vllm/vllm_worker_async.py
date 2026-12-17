@@ -212,44 +212,82 @@ def _normalize_tool_call_arguments(messages: list[dict]) -> None:
                     target["arguments"] = {}
 
 
-def _tool_call_start_token_id(tool_parser_name: str, tokenizer) -> Optional[int]:
-    """[CUSTOM] Id of the configured tool parser's call-start token (e.g. `<tool_call>`).
+def _tool_call_token_ids(
+    tool_parser_name: str, tokenizer
+) -> tuple[Optional[int], Optional[int]]:
+    """[CUSTOM] Ids of the tool parser's call-start/end tokens (`<tool_call>`, `</tool_call>`).
 
-    Read from the parser, not hard-coded. `tool_call_start_token` is a convention of
-    vLLM's parsers, not part of the ToolParser interface: hermes and qwen3_coder set it
-    on the parser, qwen3_xml on its inner `parser`. None if the parser has no such
-    token or it is not a single vocabulary entry.
+    Read from the parser, not hard-coded. `tool_call_start_token`/`tool_call_end_token`
+    are a convention of vLLM's parsers, not part of the ToolParser interface: hermes and
+    qwen3_coder set them on the parser, qwen3_xml on its inner `parser`. None for a
+    token the parser does not have or that is not a single vocabulary entry.
     """
     from vllm.tool_parsers.abstract_tool_parser import ToolParserManager
 
     parser = ToolParserManager.get_tool_parser(tool_parser_name)(tokenizer)
-    token = getattr(parser, "tool_call_start_token", None) or getattr(
-        getattr(parser, "parser", None), "tool_call_start_token", None
-    )
-    return tokenizer.get_vocab().get(token) if token else None
+    vocab = tokenizer.get_vocab()
+
+    def token_id(attr: str) -> Optional[int]:
+        token = getattr(parser, attr, None) or getattr(
+            getattr(parser, "parser", None), attr, None
+        )
+        return vocab.get(token) if token else None
+
+    return token_id("tool_call_start_token"), token_id("tool_call_end_token")
 
 
 def _warn_on_tool_call_count_mismatch(
-    response, final_res, tool_call_start_token_id: int
+    response,
+    final_res,
+    tool_call_start_token_id: int,
+    tool_call_end_token_id: Optional[int],
 ) -> None:
-    """[CUSTOM] Warn when parsed tool calls differ from generated call-start tokens.
+    """[CUSTOM] Warn when parsed tool calls differ from generated call-start/end tokens.
 
     Lost tool calls (only the first call of a turn executed) went unnoticed for a whole
-    training run. Counts token ids, so it works whatever `skip_special_tokens` is.
+    training run. Counts token ids, so it works whatever `skip_special_tokens` is. The
+    end tokens catch a literal `</tool_call>` inside an argument, which cuts the call
+    without changing the number of calls. They are not checked on truncated outputs,
+    whose last call may be parsed without its end tag.
     """
     outputs = {output.index: output for output in final_res.outputs}
     for choice in response.choices:
         output = outputs.get(choice.index)
         if output is None:
             continue
-        num_generated = list(output.token_ids).count(tool_call_start_token_id)
+        token_ids = list(output.token_ids)
+        num_starts = token_ids.count(tool_call_start_token_id)
         num_parsed = len(choice.message.tool_calls or [])
-        if num_generated != num_parsed:
+        check_ends = (
+            tool_call_end_token_id is not None and output.finish_reason != "length"
+        )
+        num_ends = token_ids.count(tool_call_end_token_id) if check_ends else None
+        if num_starts != num_parsed or (check_ends and num_ends != num_parsed):
             LOGGER.warning(
                 f"Tool-call count mismatch in response {response.id} choice "
-                f"{choice.index}: generated {num_generated} call-start tokens, "
-                f"parsed {num_parsed} tool calls"
+                f"{choice.index}: generated {num_starts} call-start tokens"
+                + (f" and {num_ends} call-end tokens" if check_ends else "")
+                + f", parsed {num_parsed} tool calls"
             )
+
+
+def _warn_on_invalid_tool_call_arguments(response) -> None:
+    """[CUSTOM] Warn when a parsed tool call's arguments are not valid JSON.
+
+    Catches what the count check cannot: with qwen3_xml, two `<function=...>` blocks
+    inside one `<tool_call>` become a single call with broken arguments (one
+    call-start token, one parsed call). The call still fails in the tool, as it should.
+    """
+    for choice in response.choices:
+        for tool_call in choice.message.tool_calls or []:
+            try:
+                json.loads(tool_call.function.arguments)
+            except (json.JSONDecodeError, TypeError):
+                LOGGER.warning(
+                    f"Invalid JSON arguments in response {response.id} choice "
+                    f"{choice.index}, tool call {tool_call.function.name!r}: "
+                    f"{tool_call.function.arguments!r}"
+                )
 
 
 def _drop_tool_calls_in_unclosed_thinking(
@@ -622,13 +660,15 @@ class VllmAsyncGenerationWorkerImpl(BaseVllmGenerationWorker):
 
         engine_client = self.llm
         model_config = self.llm_async_engine_args.create_model_config()
-        # [CUSTOM] Used by _warn_on_tool_call_count_mismatch; None disables the check.
+        # [CUSTOM] Used by _warn_on_tool_call_count_mismatch; a None start token
+        # disables the check, a None end token only its end-token part.
         tool_call_start_token_id = None
+        tool_call_end_token_id = None
         tool_parser_name = self.cfg["vllm_cfg"].get(
             "http_server_serving_chat_kwargs", {}
         ).get("tool_parser")
         if tool_parser_name:
-            tool_call_start_token_id = _tool_call_start_token_id(
+            tool_call_start_token_id, tool_call_end_token_id = _tool_call_token_ids(
                 tool_parser_name, engine_client.renderer.tokenizer
             )
             if tool_call_start_token_id is None:
@@ -903,7 +943,10 @@ class VllmAsyncGenerationWorkerImpl(BaseVllmGenerationWorker):
                     and final_res is not None
                 ):
                     _warn_on_tool_call_count_mismatch(
-                        response, final_res, tool_call_start_token_id
+                        response,
+                        final_res,
+                        tool_call_start_token_id,
+                        tool_call_end_token_id,
                     )
                 # [CUSTOM] After the count check, which compares the parser with the
                 # generated tokens. With thinking disabled the template closes
@@ -925,6 +968,10 @@ class VllmAsyncGenerationWorkerImpl(BaseVllmGenerationWorker):
                         think_end_token_id,
                         request.include_reasoning,
                     )
+                # [CUSTOM] After the drop above, so only the calls that will run are
+                # checked.
+                if request.tools and isinstance(response, ChatCompletionResponse):
+                    _warn_on_invalid_tool_call_arguments(response)
                 if (
                     not worker_self._return_routed_experts_enabled()
                     or not isinstance(response, ChatCompletionResponse)
@@ -1020,6 +1067,10 @@ class VllmAsyncGenerationWorkerImpl(BaseVllmGenerationWorker):
             # calls change. Side effect: special tokens generated by mistake (e.g.
             # `<tool_response>`) now show up in `content`. vLLM's hermes parser does the
             # same in adjust_request. Forced even if the client sets it.
+            # Known limitation: a tag written inside an argument is read as a tag.
+            # qwen3_xml cuts the argument at a literal `<tool_call>` or `</tool_call>`,
+            # qwen3_coder only at `</tool_call>`. The count check warns, but the cut
+            # call still runs.
             if request.tools and request.tool_choice != "none":
                 if (
                     "skip_special_tokens" in request.model_fields_set
