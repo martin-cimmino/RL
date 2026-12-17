@@ -835,11 +835,13 @@ class VllmAsyncGenerationWorkerImpl(BaseVllmGenerationWorker):
                     **kwargs,
                 )
                 # [CUSTOM] "required"/named tool_choice use JSON guided decoding (no
-                # call-start tokens), so only "auto" is checked.
+                # call-start tokens), so only "auto" is checked. With
+                # parallel_tool_calls off vLLM keeps only the first call on purpose.
                 if (
                     tool_call_start_token_id is not None
                     and request.tools
                     and request.tool_choice == "auto"
+                    and request.parallel_tool_calls
                     and isinstance(response, ChatCompletionResponse)
                     and final_res is not None
                 ):
