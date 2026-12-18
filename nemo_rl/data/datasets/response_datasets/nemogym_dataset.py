@@ -36,7 +36,7 @@ class NemoGymDataset(RawDataset):
 
         # load raw line from jsonl
         # will use `json.loads` to load to dict format at `nemo_gym_data_processor` later since `Dataset` cannot handle nested structure well
-        with open(data_path) as f:
+        with open(data_path, encoding="utf-8") as f:
             self.dataset = [raw_line for raw_line in f]
 
         # format the dataset
