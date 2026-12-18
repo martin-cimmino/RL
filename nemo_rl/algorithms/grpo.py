@@ -4454,6 +4454,16 @@ def async_grpo_train(
                             per_group_metrics.setdefault(k, []).append(v)
                     rollout_metrics = aggregate_rollout_metrics(per_group_metrics)
 
+                    # [CUSTOM] Same opt-in as the sync path: drop the Tables, which
+                    # hold every rollout's whole NeMo-Gym response: they are heavy
+                    # and already saved as train_data_step*.jsonl dumps elsewhere.
+                    if not _should_log_nemo_gym_responses(master_config):
+                        rollout_metrics = {
+                            k: v
+                            for k, v in rollout_metrics.items()
+                            if "full_result" not in k
+                        }
+
                 # Enforce fixed training batch: num_prompts_per_step * num_generations_per_prompt
                 expected_batch_size = (
                     master_config.grpo["num_prompts_per_step"]
