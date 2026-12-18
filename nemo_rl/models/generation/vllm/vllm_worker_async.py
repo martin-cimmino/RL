@@ -247,10 +247,25 @@ def _warn_on_tool_call_count_mismatch(
     Lost tool calls (only the first call of a turn executed) went unnoticed for a whole
     training run. Counts token ids, so it works whatever `skip_special_tokens` is. More
     calls than tags is not a loss (qwen3_coder splits two `<function=...>` blocks
-    inside one `<tool_call>` into two valid calls), so it is not reported. The
-    end tokens catch a literal `</tool_call>` inside an argument, which cuts the call
-    without changing the number of calls. They are not checked on truncated outputs,
-    whose last call may be parsed without its end tag.
+    inside one `<tool_call>` into two valid calls), so it is not reported.
+
+    Known limitations of qwen3_coder, with vLLM's default skip_special_tokens=True
+    (the tags are stripped and the parser falls back to every `<function=...>`):
+    - A first call without `</function>` merges with the next one: fewer calls than
+      call-start tokens.
+    - `<tool_call>` written inside an argument as ordinary tokens (not the special
+      token) stays in the text and disables the fallback: only what follows it is
+      parsed, so calls are lost.
+    - A `</tool_call>` special token inside an argument is stripped from it: the call
+      runs with a changed argument. The end-token count tracks how often this happens
+      (newer vLLM versions handle it differently). End tokens are not checked on
+      truncated outputs, whose last call may lack its end tag.
+    - A literal `</function>` or `<parameter=` inside an argument cuts or splits it,
+      with or without the tags. This check cannot see it.
+    - `<function=name>` written in the text before the calls takes the next call's
+      arguments under its own name. One call per tag, so this check cannot see it.
+    Calls written in unclosed thinking (no `</think>`) are reasoning, not run: they are
+    reported too, as 0 parsed calls.
     """
     outputs = {output.index: output for output in final_res.outputs}
     for choice in response.choices:
@@ -271,63 +286,6 @@ def _warn_on_tool_call_count_mismatch(
                 + (f" and {num_ends} call-end tokens" if check_ends else "")
                 + f", parsed {num_parsed} tool calls"
             )
-
-
-def _warn_on_invalid_tool_call_arguments(response) -> None:
-    """[CUSTOM] Warn when a parsed tool call's arguments are not valid JSON.
-
-    Catches what the count check cannot: with qwen3_xml, two `<function=...>` blocks
-    inside one `<tool_call>` become a single call with broken arguments (one
-    call-start token, one parsed call). The call still fails in the tool, as it should.
-    """
-    for choice in response.choices:
-        for tool_call in choice.message.tool_calls or []:
-            try:
-                json.loads(tool_call.function.arguments)
-            except (json.JSONDecodeError, TypeError):
-                LOGGER.warning(
-                    f"Invalid JSON arguments in response {response.id} choice "
-                    f"{choice.index}, tool call {tool_call.function.name!r}: "
-                    f"{tool_call.function.arguments!r}"
-                )
-
-
-def _drop_tool_calls_in_unclosed_thinking(
-    response,
-    final_res,
-    think_start_token: str,
-    think_end_token_id: int,
-    include_reasoning: bool,
-) -> None:
-    """[CUSTOM] Turn a choice that never closed its thinking into reasoning only.
-
-    vLLM's qwen3 reasoning parser treats `<tool_call>` as an implicit end of thinking
-    when `</think>` is missing, so those calls get executed. We don't want to reward
-    that format: the whole text goes back to reasoning and no tool runs, as before
-    skip_special_tokens was forced to False. Checked on token ids, not on text.
-    """
-    outputs = {output.index: output for output in final_res.outputs}
-    for choice in response.choices:
-        output = outputs.get(choice.index)
-        if (
-            output is None
-            or not choice.message.tool_calls
-            or think_end_token_id in output.token_ids
-        ):
-            continue
-        LOGGER.warning(
-            f"Tool calls in unclosed thinking in response {response.id} choice "
-            f"{choice.index}: dropped "
-            f"{len(choice.message.tool_calls)} tool calls, the whole output is "
-            "returned as reasoning."
-        )
-        # Strip a generated start tag, as the reasoning parser does.
-        text_parts = output.text.partition(think_start_token)
-        text = text_parts[2] if text_parts[1] else text_parts[0]
-        choice.message.reasoning = text if include_reasoning else None
-        choice.message.content = None
-        choice.message.tool_calls = []
-        choice.finish_reason = output.finish_reason or "stop"
 
 
 class VllmAsyncGenerationWorkerImpl(BaseVllmGenerationWorker):
@@ -678,25 +636,6 @@ class VllmAsyncGenerationWorkerImpl(BaseVllmGenerationWorker):
                     f"Tool parser {tool_parser_name!r} has no call-start token in the "
                     "vocabulary: the tool-call count check is disabled."
                 )
-        # [CUSTOM] Used by _drop_tool_calls_in_unclosed_thinking; None disables it.
-        think_start_token = None
-        think_end_token_id = None
-        reasoning_parser_name = (
-            self.cfg["vllm_cfg"]
-            .get("http_server_serving_chat_kwargs", {})
-            .get("reasoning_parser")
-        )
-        if reasoning_parser_name:
-            reasoning_parser = ReasoningParserManager.get_reasoning_parser(
-                reasoning_parser_name
-            )(engine_client.renderer.tokenizer)
-            think_start_token = getattr(reasoning_parser, "start_token", None)
-            think_end_token_id = getattr(reasoning_parser, "end_token_id", None)
-            if think_start_token is None or think_end_token_id is None:
-                LOGGER.warning(
-                    f"Reasoning parser {reasoning_parser_name!r} has no start/end "
-                    "token: tool calls in unclosed thinking are not dropped."
-                )
         base_model_paths = [
             BaseModelPath(
                 name=model_config.served_model_name, model_path=model_config.model
@@ -950,30 +889,6 @@ class VllmAsyncGenerationWorkerImpl(BaseVllmGenerationWorker):
                         tool_call_start_token_id,
                         tool_call_end_token_id,
                     )
-                # [CUSTOM] After the count check, which compares the parser with the
-                # generated tokens. With thinking disabled the template closes
-                # `</think>` in the prompt, so the generation never contains it.
-                if (
-                    think_end_token_id is not None
-                    and request.tools
-                    and request.tool_choice == "auto"
-                    and isinstance(response, ChatCompletionResponse)
-                    and final_res is not None
-                    and self._effective_chat_template_kwargs(request).get(
-                        "enable_thinking", True
-                    )
-                ):
-                    _drop_tool_calls_in_unclosed_thinking(
-                        response,
-                        final_res,
-                        think_start_token,
-                        think_end_token_id,
-                        request.include_reasoning,
-                    )
-                # [CUSTOM] After the drop above, so only the calls that will run are
-                # checked.
-                if request.tools and isinstance(response, ChatCompletionResponse):
-                    _warn_on_invalid_tool_call_arguments(response)
                 if (
                     not worker_self._return_routed_experts_enabled()
                     or not isinstance(response, ChatCompletionResponse)
@@ -1059,30 +974,6 @@ class VllmAsyncGenerationWorkerImpl(BaseVllmGenerationWorker):
                 request.top_p = generation_config["top_p"]
             else:
                 assert request.top_p == generation_config["top_p"]
-
-            # [CUSTOM] Keep special tokens in the text the tool parser reads. DomynEdge
-            # marks `<tool_call>`/`</tool_call>` as special: with vLLM's default
-            # skip_special_tokens=True they are stripped before parsing, and qwen3_xml
-            # merges every call of a turn into one, so only the first is executed.
-            # Training is unaffected: it uses the generated token ids, and the next
-            # turn's prompt reuses them (required_prefix_token_ids); only the parsed
-            # calls change. Side effect: special tokens generated by mistake (e.g.
-            # `<tool_response>`) now show up in `content`. vLLM's hermes parser does the
-            # same in adjust_request. Forced even if the client sets it.
-            # Known limitation: a tag written inside an argument is read as a tag.
-            # qwen3_xml cuts the argument at a literal `<tool_call>` or `</tool_call>`,
-            # qwen3_coder only at `</tool_call>`. The count check warns, but the cut
-            # call still runs.
-            if request.tools and request.tool_choice != "none":
-                if (
-                    "skip_special_tokens" in request.model_fields_set
-                    and request.skip_special_tokens
-                ):
-                    LOGGER.warning(
-                        "Request with tools sets skip_special_tokens=True: overridden "
-                        "to False so the tool parser sees the tool-call tags."
-                    )
-                request.skip_special_tokens = False
 
             try:
                 generator = await openai_serving_chat.create_chat_completion(
