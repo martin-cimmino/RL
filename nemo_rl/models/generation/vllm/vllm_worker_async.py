@@ -212,6 +212,82 @@ def _normalize_tool_call_arguments(messages: list[dict]) -> None:
                     target["arguments"] = {}
 
 
+def _tool_call_token_ids(
+    tool_parser_name: str, tokenizer
+) -> tuple[Optional[int], Optional[int]]:
+    """[CUSTOM] Ids of the tool parser's call-start/end tokens (`<tool_call>`, `</tool_call>`).
+
+    Read from the parser, not hard-coded. `tool_call_start_token`/`tool_call_end_token`
+    are a convention of vLLM's parsers, not part of the ToolParser interface: hermes and
+    qwen3_coder set them on the parser, qwen3_xml on its inner `parser`. None for a
+    token the parser does not have or that is not a single vocabulary entry.
+    """
+    from vllm.tool_parsers.abstract_tool_parser import ToolParserManager
+
+    parser = ToolParserManager.get_tool_parser(tool_parser_name)(tokenizer)
+    vocab = tokenizer.get_vocab()
+
+    def token_id(attr: str) -> Optional[int]:
+        token = getattr(parser, attr, None) or getattr(
+            getattr(parser, "parser", None), attr, None
+        )
+        return vocab.get(token) if token else None
+
+    return token_id("tool_call_start_token"), token_id("tool_call_end_token")
+
+
+def _warn_on_tool_call_count_mismatch(
+    response,
+    final_res,
+    tool_call_start_token_id: int,
+    tool_call_end_token_id: Optional[int],
+) -> None:
+    """[CUSTOM] Warn when fewer tool calls are parsed than call-start/end tokens generated.
+
+    Lost tool calls (only the first call of a turn executed) went unnoticed for a whole
+    training run. Counts token ids, so it works whatever `skip_special_tokens` is. More
+    calls than tags is not a loss (qwen3_coder splits two `<function=...>` blocks
+    inside one `<tool_call>` into two valid calls), so it is not reported.
+
+    Known limitations of qwen3_coder, with vLLM's default skip_special_tokens=True
+    (the tags are stripped and the parser falls back to every `<function=...>`):
+    - A first call without `</function>` merges with the next one: fewer calls than
+      call-start tokens.
+    - `<tool_call>` written inside an argument as ordinary tokens (not the special
+      token) stays in the text and disables the fallback: only what follows it is
+      parsed, so calls are lost.
+    - A `</tool_call>` special token inside an argument is stripped from it: the call
+      runs with a changed argument. The end-token count tracks how often this happens
+      (newer vLLM versions handle it differently). End tokens are not checked on
+      truncated outputs, whose last call may lack its end tag.
+    - A literal `</function>` or `<parameter=` inside an argument cuts or splits it,
+      with or without the tags. This check cannot see it.
+    - `<function=name>` written in the text before the calls takes the next call's
+      arguments under its own name. One call per tag, so this check cannot see it.
+    Calls written in unclosed thinking (no `</think>`) are reasoning, not run: they are
+    reported too, as 0 parsed calls.
+    """
+    outputs = {output.index: output for output in final_res.outputs}
+    for choice in response.choices:
+        output = outputs.get(choice.index)
+        if output is None:
+            continue
+        token_ids = list(output.token_ids)
+        num_starts = token_ids.count(tool_call_start_token_id)
+        num_parsed = len(choice.message.tool_calls or [])
+        check_ends = (
+            tool_call_end_token_id is not None and output.finish_reason != "length"
+        )
+        num_ends = token_ids.count(tool_call_end_token_id) if check_ends else None
+        if num_parsed < num_starts or (check_ends and num_parsed < num_ends):
+            LOGGER.warning(
+                f"Tool-call count mismatch in response {response.id} choice "
+                f"{choice.index}: generated {num_starts} call-start tokens"
+                + (f" and {num_ends} call-end tokens" if check_ends else "")
+                + f", parsed {num_parsed} tool calls"
+            )
+
+
 class VllmAsyncGenerationWorkerImpl(BaseVllmGenerationWorker):
     def __init__(
         self,
@@ -544,6 +620,22 @@ class VllmAsyncGenerationWorkerImpl(BaseVllmGenerationWorker):
 
         engine_client = self.llm
         model_config = self.llm_async_engine_args.create_model_config()
+        # [CUSTOM] Used by _warn_on_tool_call_count_mismatch; a None start token
+        # disables the check, a None end token only its end-token part.
+        tool_call_start_token_id = None
+        tool_call_end_token_id = None
+        tool_parser_name = self.cfg["vllm_cfg"].get(
+            "http_server_serving_chat_kwargs", {}
+        ).get("tool_parser")
+        if tool_parser_name:
+            tool_call_start_token_id, tool_call_end_token_id = _tool_call_token_ids(
+                tool_parser_name, engine_client.renderer.tokenizer
+            )
+            if tool_call_start_token_id is None:
+                LOGGER.warning(
+                    f"Tool parser {tool_parser_name!r} has no call-start token in the "
+                    "vocabulary: the tool-call count check is disabled."
+                )
         base_model_paths = [
             BaseModelPath(
                 name=model_config.served_model_name, model_path=model_config.model
@@ -780,6 +872,23 @@ class VllmAsyncGenerationWorkerImpl(BaseVllmGenerationWorker):
                     *args,
                     **kwargs,
                 )
+                # [CUSTOM] "required"/named tool_choice use JSON guided decoding (no
+                # call-start tokens), so only "auto" is checked. With
+                # parallel_tool_calls off vLLM keeps only the first call on purpose.
+                if (
+                    tool_call_start_token_id is not None
+                    and request.tools
+                    and request.tool_choice == "auto"
+                    and request.parallel_tool_calls
+                    and isinstance(response, ChatCompletionResponse)
+                    and final_res is not None
+                ):
+                    _warn_on_tool_call_count_mismatch(
+                        response,
+                        final_res,
+                        tool_call_start_token_id,
+                        tool_call_end_token_id,
+                    )
                 if (
                     not worker_self._return_routed_experts_enabled()
                     or not isinstance(response, ChatCompletionResponse)

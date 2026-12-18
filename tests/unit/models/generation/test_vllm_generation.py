@@ -42,6 +42,8 @@ from nemo_rl.models.generation.vllm.vllm_worker import (
 from nemo_rl.models.generation.vllm.vllm_worker_async import (
     VllmAsyncGenerationWorkerImpl,
     _replace_prefix_tokens,
+    _tool_call_token_ids,
+    _warn_on_tool_call_count_mismatch,
 )
 from nemo_rl.models.policy import LoRAConfig, PolicyConfig
 from nemo_rl.models.policy.lm_policy import Policy
@@ -283,6 +285,9 @@ def _install_fake_vllm_openai_modules(monkeypatch):
     )
     make_module("vllm.exceptions", VLLMValidationError=VLLMValidationError)
     make_module(
+        "vllm.entrypoints.chat_utils", load_chat_template=lambda template: template
+    )
+    make_module(
         "vllm.reasoning.abs_reasoning_parsers",
         ReasoningParserManager=ReasoningParserManager,
     )
@@ -342,6 +347,131 @@ def test_vllm_async_http_server_loads_reasoning_parser_plugin(monkeypatch):
     assert openai_serving_chat.instances[0].kwargs["reasoning_parser"] == "nano_v3"
     # make sure that the config attribute does not leak into `http_server_serving_chat_kwargs`
     assert "reasoning_parser_plugin" not in openai_serving_chat.instances[0].kwargs
+
+
+@pytest.mark.parametrize("end_token_id, warned_choices", [(8, [1, 2]), (None, [1])])
+def test_warn_on_tool_call_count_mismatch(caplog, end_token_id, warned_choices):
+    # 7 = `<tool_call>`, 8 = `</tool_call>`, 1 = any other token.
+    def make(index, token_ids, num_parsed, finish_reason="stop"):
+        output = types.SimpleNamespace(
+            index=index, token_ids=token_ids, finish_reason=finish_reason
+        )
+        choice = types.SimpleNamespace(
+            index=index,
+            message=types.SimpleNamespace(tool_calls=[object()] * num_parsed),
+        )
+        return output, choice
+
+    pairs = [
+        make(0, [7, 1, 8, 7, 1, 8], 2),  # two calls, both parsed
+        make(1, [7, 8] * 5, 1),  # five calls, one parsed
+        make(2, [7, 1, 8, 1, 8], 1),  # `</tool_call>` inside the argument
+        make(3, [7, 1, 8, 7, 1], 2, "length"),  # last call cut by max_tokens
+        make(4, [7, 1, 1, 8], 2),  # two functions in one `<tool_call>`, split
+    ]
+    final_res = types.SimpleNamespace(outputs=[output for output, _ in pairs])
+    response = types.SimpleNamespace(
+        id="chatcmpl-x", choices=[choice for _, choice in pairs]
+    )
+
+    with caplog.at_level("WARNING"):
+        _warn_on_tool_call_count_mismatch(response, final_res, 7, end_token_id)
+    assert [
+        int(record.getMessage().split(" choice ")[1].split(":")[0])
+        for record in caplog.records
+    ] == warned_choices
+    if end_token_id is None:
+        assert "choice 1: generated 5 call-start tokens, parsed 1" in caplog.text
+    else:
+        assert "choice 2: generated 1 call-start tokens and 2 call-end tokens" in (
+            caplog.text
+        )
+
+
+@pytest.mark.parametrize("tool_parser_name", ["hermes", "qwen3_xml", "qwen3_coder"])
+def test_tool_call_token_ids_read_the_parser(tool_parser_name):
+    pytest.importorskip("vllm.tool_parsers.abstract_tool_parser")
+    tokenizer = MagicMock()
+    tokenizer.get_vocab.return_value = {"<tool_call>": 115260, "</tool_call>": 115261}
+    assert _tool_call_token_ids(tool_parser_name, tokenizer) == (115260, 115261)
+
+
+# Text after `</think>` of a real DomynEdge math rollout: one turn with 5 parallel
+# tool calls. `<tool_call>`/`</tool_call>` are special tokens in that tokenizer, so
+# with vLLM's default `skip_special_tokens=True` the parser sees the text without them.
+_FIVE_CALLS = [
+    ("add", "a", "2", "b", "2"),
+    ("log", "a", "5", "base", "5"),
+    ("add", "a", "8", "b", "5"),
+    ("return_constant", "a", "5", None, None),
+    ("divide", "a", "4", "b", "3"),
+]
+
+
+def _five_calls_text(with_tags: bool) -> str:
+    blocks = []
+    for name, p1, v1, p2, v2 in _FIVE_CALLS:
+        body = f"<function={name}>\n<parameter={p1}>\n{v1}\n</parameter>\n"
+        if p2 is not None:
+            body += f"<parameter={p2}>\n{v2}\n</parameter>\n"
+        body += "</function>"
+        blocks.append(f"<tool_call>\n{body}\n</tool_call>" if with_tags else body)
+    return "\n\n" + "\n".join(blocks)
+
+
+def _qwen3_coder_parser():
+    parser_module = pytest.importorskip("vllm.tool_parsers.qwen3coder_tool_parser")
+    tokenizer = MagicMock()
+    tokenizer.get_vocab.return_value = {"<tool_call>": 115260, "</tool_call>": 115261}
+    return parser_module.Qwen3CoderToolParser(tokenizer, tools=None)
+
+
+@pytest.mark.parametrize("with_tags", [True, False])
+def test_qwen3_coder_parser_reads_every_parallel_call(with_tags):
+    # Without the tags (skip_special_tokens=True) qwen3_coder falls back to every
+    # `<function=...>` block, so no call is lost (qwen3_xml keeps only the first).
+    result = _qwen3_coder_parser().extract_tool_calls(
+        _five_calls_text(with_tags), request=None
+    )
+    assert [call.function.name for call in result.tool_calls] == [
+        call[0] for call in _FIVE_CALLS
+    ]
+    assert json.loads(result.tool_calls[1].function.arguments) == {
+        "a": "5",
+        "base": "5",
+    }
+
+
+# Two `<function=...>` blocks inside one `<tool_call>`: a formatting error.
+_TWO_FUNCTIONS = (
+    "<function=add>\n<parameter=a>\n1\n</parameter>\n</function>\n"
+    "<function=log>\n<parameter=x>\n2\n</parameter>\n</function>\n"
+)
+
+
+@pytest.mark.parametrize("with_tags", [True, False])
+def test_qwen3_coder_parser_splits_two_functions_in_one_tool_call(with_tags):
+    text = f"<tool_call>\n{_TWO_FUNCTIONS}</tool_call>" if with_tags else _TWO_FUNCTIONS
+    result = _qwen3_coder_parser().extract_tool_calls(text, request=None)
+    assert [call.function.name for call in result.tool_calls] == ["add", "log"]
+    for call in result.tool_calls:
+        json.loads(call.function.arguments)
+
+
+def test_qwen3_reasoning_parser_keeps_unclosed_thinking_as_reasoning():
+    # Without the tags in the text, the qwen3 reasoning parser has no implicit end of
+    # thinking: a turn with no `</think>` stays reasoning and no tool call runs.
+    parser_module = pytest.importorskip("vllm.reasoning.qwen3_reasoning_parser")
+    tokenizer = MagicMock()
+    tokenizer.get_vocab.return_value = {
+        "<think>": 1,
+        "</think>": 2,
+        "<tool_call>": 115260,
+        "</tool_call>": 115261,
+    }
+    parser = parser_module.Qwen3ReasoningParser(tokenizer)
+    text = "let me compute" + _five_calls_text(with_tags=False)
+    assert parser.extract_reasoning(text, request=None) == (text, None)
 
 
 def test_nano_v3_reasoning_parser_swaps_reasoning_when_thinking_disabled(
