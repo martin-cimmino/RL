@@ -173,6 +173,36 @@ Template repr (detokenized): {repr(tokenizer.decode(template_token_ids))}"""
     )
 
 
+def _apply_request_sampling_params(request, generation_config) -> None:
+    """Fill in or check the sampling params of an HTTP chat completion request.
+
+    The request sampling params need to exactly match those as are set in NeMo RL.
+    If they do not match, the inference will be off policy and destroy training stability.
+
+    This server is shared by every caller of `policy_model` (i.e. rollouts and judge).
+    Leaving a sampling param unset adopts the training config's value (so nothing breaks).
+    A caller that explicitly sets a *mismatching* value hits the assert and breaks instead.
+
+    [CUSTOM] The one exception is a request that sets `allow_off_policy_sampling: true`.
+    It is for callers whose generated tokens are never trained on (e.g. an LLM judge that
+    shares the policy server and wants temperature 0). Such a request keeps the sampling
+    params it sets; unset ones still adopt the training config's value. Rollout requests
+    must never set the flag.
+    """
+    off_policy = bool(getattr(request, "allow_off_policy_sampling", False))
+    for name in ("temperature", "top_p"):
+        expected = generation_config[name]
+        value = getattr(request, name)
+        if value is None:
+            setattr(request, name, expected)
+        elif not off_policy:
+            assert value == expected, (
+                f"Request `{name}` must be unset or equal to the training value {expected}. "
+                f"Got `{value}`. Set `allow_off_policy_sampling: true` only for requests "
+                "whose tokens are not used for training."
+            )
+
+
 def _normalize_tool_call_arguments(messages: list[dict]) -> None:
     """[CUSTOM] Normalize each tool_call's arguments from a JSON-encoded string (the standard
     OpenAI/vLLM wire format -- see vllm.entrypoints.openai.engine.protocol.FunctionCall.
@@ -844,6 +874,8 @@ class VllmAsyncGenerationWorkerImpl(BaseVllmGenerationWorker):
             NeMoRLOpenAIChatRequestMixin, ChatCompletionRequest
         ):
             required_prefix_token_ids: Optional[List[int]] = None
+            # [CUSTOM] See _apply_request_sampling_params.
+            allow_off_policy_sampling: bool = False
 
         # vLLM 0.20 routes both /v1/chat/completions and /tokenize through
         # OpenAIServingRender.preprocess_chat, so the prefix-token override
@@ -960,20 +992,7 @@ class VllmAsyncGenerationWorkerImpl(BaseVllmGenerationWorker):
             )
             request.top_k = -1
 
-            # The request sampling params need to exactly match those as are set in NeMo RL.
-            # If they do not match, the inference will be off policy and destroy training stability.
-            # [CUSTOM] This server is shared by every caller of `policy_model` (i.e. 
-            # rollouts and judge). Leaving sampling params unset adopts the training
-            # config's value (so nothing breaks). A caller that explicitly sets a
-            # *mismatching* value still hits the assert below and beraks instead.
-            if request.temperature is None:
-                request.temperature = generation_config["temperature"]
-            else:
-                assert request.temperature == generation_config["temperature"]
-            if request.top_p is None:
-                request.top_p = generation_config["top_p"]
-            else:
-                assert request.top_p == generation_config["top_p"]
+            _apply_request_sampling_params(request, generation_config)
 
             try:
                 generator = await openai_serving_chat.create_chat_completion(
