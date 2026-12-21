@@ -2926,3 +2926,196 @@ class TestCollectorGroupsMultiplier:
         pushed = self.buffer.trajectories[0]["batch"]
         assert pushed["total_reward"].tolist() == [-1.0, -0.5]
         assert pushed["unshaped_total_reward"].tolist() == [1.0, 0.0]
+
+
+class TestRolloutGroupTimeoutTargetCapAndStallDiag:
+    """[CUSTOM-GROUP-TIMEOUT / -TARGET-CAP / -STALL-DIAG 2026-12-21] rl-bug fixes."""
+
+    @pytest.fixture(autouse=True)
+    def _identity_ray_get(self, monkeypatch):
+        monkeypatch.setattr(trajectory_collector_mod.ray, "get", lambda v: v)
+        self.monkeypatch = monkeypatch
+
+    make_collector = TestCollectorGroupsMultiplier.make_collector
+    register = TestCollectorGroupsMultiplier.register
+    fill = TestCollectorGroupsMultiplier.fill
+
+    # --- rollout group timeout --------------------------------------------
+
+    def test_deadline_helper(self, monkeypatch):
+        import nemo_rl.experience.rollouts as rollouts_mod
+
+        calls = []
+        monkeypatch.setattr(rollouts_mod.ray, "get", lambda ref: ("got", ref))
+        monkeypatch.setattr(
+            rollouts_mod.ray,
+            "wait",
+            lambda refs, timeout: calls.append(("wait", timeout)) or ([], refs),
+        )
+        monkeypatch.setattr(
+            rollouts_mod.ray, "cancel", lambda ref: calls.append(("cancel", ref))
+        )
+        # No timeout: plain ray.get, no ray.wait.
+        assert rollouts_mod._get_rollouts_with_deadline("ref", None) == ("got", "ref")
+        assert calls == []
+        # Expired: cancelled, then RolloutGroupTimeoutError.
+        with pytest.raises(rollouts_mod.RolloutGroupTimeoutError):
+            rollouts_mod._get_rollouts_with_deadline("ref", 5.0)
+        assert calls == [("wait", 5.0), ("cancel", "ref")]
+        # Ready in time: its result.
+        monkeypatch.setattr(rollouts_mod.ray, "wait", lambda refs, timeout: (refs, []))
+        assert rollouts_mod._get_rollouts_with_deadline("ref", 5.0) == ("got", "ref")
+
+    def test_timeout_must_be_positive(self):
+        with pytest.raises(ValueError, match="rollout_group_timeout_s"):
+            self.make_collector(rollout_group_timeout_s=0)
+        assert self.make_collector()._rollout_group_timeout_s is None
+
+    def _run_gym_group(self, collector, fake_rollout, target=0):
+        import nemo_rl.algorithms.grpo as grpo_mod
+        import nemo_rl.experience.rollouts as rollouts_mod
+
+        self.monkeypatch.setattr(grpo_mod, "_should_use_nemo_gym", lambda cfg: True)
+        self.monkeypatch.setattr(
+            rollouts_mod, "run_async_nemo_gym_rollout", fake_rollout
+        )
+        collector.master_config.policy["generation"] = {}
+        uid = self.register(collector, idx=7)
+        with collector._counter_lock:
+            collector._spawned_per_target[target] = 1
+        with collector._generation_check_lock:
+            collector._generating_targets.add(target)
+        collector._run_prompt_group_worker(
+            repeated_batch=_prompt(7),
+            generation_weight_version=0,
+            target_weight_version=target,
+            prompt_idx=3,
+            prompt_uid=uid,
+        )
+        return uid
+
+    def test_timed_out_group_goes_through_failure_path(self, capsys):
+        collector = self.make_collector(rollout_group_timeout_s=7200)
+        seen = {}
+
+        def fake_rollout(**kwargs):
+            seen["timeout_s"] = kwargs["timeout_s"]
+            raise trajectory_collector_mod.RolloutGroupTimeoutError("expired")
+
+        uid = self._run_gym_group(collector, fake_rollout)
+
+        assert seen["timeout_s"] == 7200.0
+        # Requeued as a failed attempt (counts towards max_prompt_retries).
+        assert list(collector._retry_uids) == [uid]
+        assert collector._prompt_failures[uid] == 1
+        # Reservation released (short), nothing buffered, no worker info left.
+        assert 0 not in collector._generating_targets
+        assert collector._spawned_per_target == {}
+        assert self.buffer.size() == 0
+        assert collector._worker_info == {}
+        out = capsys.readouterr().out
+        assert "timed out (prompt_idx 3" in out and "dataset idx 7" in out
+        assert "target_weight 0" in out and "released short" in out
+
+    def test_gym_path_without_timeout_passes_none(self):
+        collector = self.make_collector()
+        seen = {}
+
+        def fake_rollout(**kwargs):
+            seen["timeout_s"] = kwargs["timeout_s"]
+            raise RuntimeError("boom")
+
+        self._run_gym_group(collector, fake_rollout)
+        assert seen["timeout_s"] is None
+
+    # --- target cap (rl-bug C) ---------------------------------------------
+
+    def test_targets_capped_at_max_num_steps(self):
+        collector = self.make_collector(max_age=2, grpo_extra={"max_num_steps": 3})
+        assert collector._calculate_target_weights(0) == [0, 1, 2]
+        assert collector._calculate_target_weights(1) == [2]
+        assert collector._calculate_target_weights(2) == []
+        # Current version 3 is not even a gap-fill candidate.
+        assert collector._find_target_needing_generation(3) == (None, 0)
+        assert collector._find_target_needing_generation(1) == (2, 2)
+
+    def test_targets_uncapped_without_max_num_steps(self):
+        collector = self.make_collector(max_age=2)
+        assert collector._calculate_target_weights(2) == [3, 4]
+
+    def test_surplus_not_reassigned_past_last_step(self):
+        collector = self.make_collector(
+            max_age=2, flexible_sampling=True, grpo_extra={"max_num_steps": 2}
+        )
+        self.fill(target=1, n=2)
+        # Target 1 is full; target 2 would be next but is never trained.
+        assert collector._claim_target(1, generation_weight_version=1) is None
+
+    # --- stall diagnostics -------------------------------------------------
+
+    def test_stall_monitor(self):
+        now = [0.0]
+        monitor = trajectory_collector_mod.StallMonitor(60, clock=lambda: now[0])
+        assert monitor.update((5, 10)) is None
+        now[0] = 59
+        assert monitor.update((5, 10)) is None
+        now[0] = 61
+        assert monitor.update((5, 10)) == 61
+        now[0] = 100
+        assert monitor.update((5, 10)) is None  # once per interval
+        now[0] = 125
+        assert monitor.update((5, 10)) == 125
+        now[0] = 130
+        assert monitor.update((5, 9)) is None  # progress resets
+        now[0] = 189
+        assert monitor.update((5, 9)) is None
+        now[0] = 190
+        assert monitor.update((5, 9)) == 60
+
+    def test_stall_monitor_disabled(self):
+        for interval in (None, 0):
+            monitor = trajectory_collector_mod.StallMonitor(interval, clock=lambda: 1e9)
+            assert monitor.update(1) is None and monitor.update(1) is None
+
+    def test_get_inflight_workers_oldest_first(self, monkeypatch):
+        collector = self.make_collector()
+
+        def thread(alive):
+            t = mock.MagicMock()
+            t.is_alive.return_value = alive
+            return t
+
+        base = {"generation_weight_version": 0, "prompt_uid": 1, "dataset_idx": 2}
+        collector._worker_info = {
+            thread(True): {**base, "target": 5, "prompt_idx": 0, "start_time": 300.0},
+            thread(True): {**base, "target": 4, "prompt_idx": 1, "start_time": 100.0},
+            thread(True): {**base, "target": 5, "prompt_idx": 2, "start_time": 200.0},
+            thread(False): {**base, "target": 9, "prompt_idx": 3, "start_time": 1.0},
+        }
+        monkeypatch.setattr(trajectory_collector_mod.time, "time", lambda: 400.0)
+        info = collector.get_inflight_workers(limit=2)
+        assert info["num_inflight"] == 3
+        assert info["per_target"] == {4: 1, 5: 2}
+        assert [w["prompt_idx"] for w in info["oldest"]] == [1, 2]
+        assert [w["age_s"] for w in info["oldest"]] == [300.0, 200.0]
+        text = trajectory_collector_mod.format_inflight_workers(info)
+        assert "3 prompt-group workers in flight" in text
+        assert "target 4 (gen v0), prompt_idx 1" in text and "5.0 min ago" in text
+
+    def test_worker_info_recorded_while_running(self):
+        collector = self.make_collector()
+        snapshot = {}
+
+        def fake_rollout(**kwargs):
+            snapshot.update(collector.get_inflight_workers())
+            raise RuntimeError("boom")
+
+        self._run_gym_group(collector, fake_rollout, target=0)
+        assert snapshot["num_inflight"] == 1
+        (worker,) = snapshot["oldest"]
+        assert (worker["target"], worker["prompt_idx"], worker["dataset_idx"]) == (
+            0,
+            3,
+            7,
+        )
+        assert collector._worker_info == {}
