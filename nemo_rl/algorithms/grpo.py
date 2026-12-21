@@ -638,6 +638,7 @@ def setup(
         )
 
         opd_cfg = opd_module._opd_cfg(master_config)
+        opd_module.check_teacher_system_context(master_config, tokenizer)  # [CUSTOM] OPCD
         teacher_configs = create_teacher_configs_from_opd_config(opd_cfg)
         for tcfg in teacher_configs:
             opd_teacher_nodes += tcfg.num_nodes
