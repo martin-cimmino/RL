@@ -36,6 +36,7 @@ from transformers import PreTrainedTokenizerBase
 
 from nemo_rl.algorithms.grpo import MasterConfig, scale_rewards
 from nemo_rl.algorithms.opd import (
+    TeacherReplicaRouter,
     resolve_reference_aliases,
     splice_teacher_system_context,
     teacher_seq_pad_multiple,
@@ -73,7 +74,7 @@ class AsyncTrajectoryCollector:
         replay_buffer: Any,
         start_step: int = 0,
         teacher_worker_groups: Optional[dict[str, Any]] = None,
-        alias_to_group_alias: Optional[dict[str, str]] = None,
+        alias_to_group_alias: Optional[dict[str, list[str]]] = None,
         on_policy_distillation_cfg: Optional[dict[str, Any]] = None,
     ):
         self.policy_generation = policy_generation
@@ -97,6 +98,12 @@ class AsyncTrajectoryCollector:
         self._teacher_locks: dict[str, _threading.Lock] = {
             k: _threading.Lock() for k in self.teacher_worker_groups
         }
+        # [CUSTOM] teacher replicas: alias -> pool of replicas, one lock (above) per replica
+        self._teacher_router = TeacherReplicaRouter(
+            list(self.teacher_worker_groups),
+            self.alias_to_group_alias,
+            locks=self._teacher_locks,
+        )
         self.running = False
 
         self._pg_lock: _threading.Lock = _threading.Lock()
@@ -1253,12 +1260,18 @@ class AsyncTrajectoryCollector:
         )
 
         # Map aliases to actual group keys via deduplication mapping
-        group_keys = [self.alias_to_group_alias.get(a, a) for a in reference_aliases]
+        # [CUSTOM] teacher replicas: the key is the pool (its first replica); the replica that
+        # serves the call is picked under the lock in _get_logprobs_for_group.
+        router = self._teacher_router
+        pool_replicas = {a: router.replicas(a) for a in set(reference_aliases)}
+        group_keys = [pool_replicas[a][0] for a in reference_aliases]
 
         # Group sample indices by teacher group
         group_to_indices: dict[str, list[int]] = defaultdict(list)
-        for i, gk in enumerate(group_keys):
+        replicas_by_group: dict[str, list[str]] = {}
+        for i, (a, gk) in enumerate(zip(reference_aliases, group_keys)):
             group_to_indices[gk].append(i)
+            replicas_by_group[gk] = pool_replicas[a]
 
         B, S = input_ids.shape
         # [CUSTOM] OPCD: rows of aliases with a system context are scored on a spliced prompt
@@ -1282,6 +1295,7 @@ class AsyncTrajectoryCollector:
             return result, 0.0
 
         def _get_logprobs_for_group(group_key, indices):
+            # replicas share one config, so the pool's first replica gives the dp size
             twg = self.teacher_worker_groups[group_key]
             sub_input_ids = input_ids[indices]
             sub_lengths = input_lengths[indices] if input_lengths is not None else None
@@ -1307,14 +1321,15 @@ class AsyncTrajectoryCollector:
 
             # Serialize calls per teacher to prevent NCCL collective desync
             t_lock_start = time.time()
-            with self._teacher_locks[group_key]:
+            with router.use(replicas_by_group[group_key]) as replica_key:
                 t_inference_start = time.time()
+                twg = self.teacher_worker_groups[replica_key]
                 logprobs_result = twg.get_logprobs(sub_data)
             t_done = time.time()
             lock_wait = t_inference_start - t_lock_start
             inference_time = t_done - t_inference_start
             print(
-                f"[teacher_logprob] group={group_key} samples={actual_batch_size} "
+                f"[teacher_logprob] group={replica_key} samples={actual_batch_size} "
                 f"lock_wait={lock_wait:.2f}s inference={inference_time:.2f}s"
             )
             logprobs = logprobs_result["reference_logprobs"]

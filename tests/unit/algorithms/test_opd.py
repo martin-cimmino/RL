@@ -71,6 +71,12 @@ def _make_collector(**overrides):
     for k, v in defaults.items():
         setattr(obj, k, v)
     obj._teacher_locks = {k: threading.Lock() for k in obj.teacher_worker_groups}
+    # [CUSTOM] teacher replicas (set in __init__, which this bypasses)
+    from nemo_rl.algorithms.opd import TeacherReplicaRouter
+
+    obj._teacher_router = TeacherReplicaRouter(
+        list(obj.teacher_worker_groups), obj.alias_to_group_alias, obj._teacher_locks
+    )
     return obj
 
 

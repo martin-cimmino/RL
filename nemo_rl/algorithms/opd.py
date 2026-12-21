@@ -21,7 +21,9 @@ IS truncation lives in loss_functions.ClippedPGLoss (ICE-POP mode).
 
 from __future__ import annotations
 
-from typing import Any, Optional
+import threading
+from contextlib import contextmanager
+from typing import Any, Iterator, Optional, Sequence, Union
 
 import ray
 import torch
@@ -60,6 +62,11 @@ class TeacherResourceConfig(BaseModel, extra="allow"):
     megatron_cfg_overrides: dict[str, Any] = Field(default_factory=dict)
     # [CUSTOM] DTensor-teacher-only overrides, applied on top of the student's dtensor_cfg.
     dtensor_cfg_overrides: dict[str, Any] = Field(default_factory=dict)
+    # [CUSTOM] Teacher replicas: worker groups (each num_nodes nodes) serving ONE checkpoint path;
+    # teacher calls go to the least busy one. Per checkpoint path, not per alias: set it in
+    # default_teacher_cfg, or in teacher_overrides of any alias of that path (aliases of one path
+    # must not disagree). None = 1. DTensor teachers only.
+    num_replicas: Optional[int] = Field(default=None, ge=1)
 
 
 class NonColocatedTeachersConfig(BaseModel, extra="allow"):
@@ -420,6 +427,83 @@ def teacher_seq_pad_multiple(
     return policy_make_seq_div_by
 
 
+# ---------------------------------------------------------------------------
+# [CUSTOM] Teacher replicas: routing and per-replica locking
+# ---------------------------------------------------------------------------
+
+
+def check_teacher_replicas(teacher_configs: Sequence[Any], policy_config: Any) -> None:
+    """Reject teacher replicas for Megatron teachers.
+
+    Replicas of one path would convert the HF checkpoint to the same cached mcore checkpoint
+    concurrently (the race noted in grpo.setup), so only DTensor teachers may be replicated.
+    """
+    replicated = sorted({t.pool for t in teacher_configs if t.num_replicas > 1})
+    if not replicated:
+        return
+    if not policy_config.get("dtensor_cfg", {}).get("enabled", False):
+        raise ValueError(
+            f"num_replicas > 1 (teachers {replicated}) is supported for DTensor teachers only: "
+            "Megatron replicas of one checkpoint would race on the shared cached HF->mcore "
+            "conversion. Use num_replicas: 1 or a DTensor policy."
+        )
+
+
+class TeacherReplicaRouter:
+    """Routes teacher calls to replicas and serializes calls per replica.
+
+    ``alias_to_group_alias`` maps an alias to its pool: a list of replica keys (worker-group
+    keys), or a single key (the pre-replica form). Each replica has one lock (concurrent
+    calls into one group desync NCCL). A pool of one replica just takes that lock, as before
+    replicas existed; a larger pool picks the replica with the fewest calls in flight
+    (running or waiting), ties broken round-robin.
+    """
+
+    def __init__(
+        self,
+        group_keys: Sequence[str],
+        alias_to_group_alias: dict[str, Union[str, Sequence[str]]],
+        locks: Optional[dict[str, threading.Lock]] = None,
+    ):
+        self.locks = (
+            locks if locks is not None else {k: threading.Lock() for k in group_keys}
+        )
+        self.alias_to_replicas: dict[str, list[str]] = {
+            a: [v] if isinstance(v, str) else list(v)
+            for a, v in alias_to_group_alias.items()
+        }
+        self._in_flight = {k: 0 for k in self.locks}
+        self._next: dict[str, int] = {}
+        self._mutex = threading.Lock()
+
+    def replicas(self, alias: str) -> list[str]:
+        return self.alias_to_replicas.get(alias, [alias])
+
+    def _pick(self, replicas: list[str]) -> str:
+        with self._mutex:
+            start = self._next.get(replicas[0], 0) % len(replicas)
+            order = replicas[start:] + replicas[:start]
+            key = min(order, key=lambda k: self._in_flight[k])
+            self._next[replicas[0]] = replicas.index(key) + 1
+            self._in_flight[key] += 1
+        return key
+
+    @contextmanager
+    def use(self, replicas: list[str]) -> Iterator[str]:
+        """Pick a replica of the pool, hold its lock for the call, yield its key."""
+        if len(replicas) == 1:
+            with self.locks[replicas[0]]:
+                yield replicas[0]
+            return
+        key = self._pick(replicas)
+        try:
+            with self.locks[key]:
+                yield key
+        finally:
+            with self._mutex:
+                self._in_flight[key] -= 1
+
+
 def create_teacher_worker_groups(
     master_config: Any,
     policy_config: dict[str, Any],
@@ -438,7 +522,8 @@ def create_teacher_worker_groups(
             inference placement, used to pin teacher nodes (see
             ``prepare_segment_topology``).
 
-    Returns (teacher_worker_groups, alias_to_group_alias).
+    Returns (teacher_worker_groups, alias_to_group_alias); [CUSTOM] alias_to_group_alias maps
+    an alias to the list of its pool's replica keys (one key unless num_replicas > 1).
     """
     from nemo_rl.distributed.virtual_cluster import (
         RayVirtualCluster,
@@ -467,6 +552,7 @@ def create_teacher_worker_groups(
         )
 
     teacher_configs = create_teacher_configs_from_opd_config(opd_cfg)
+    check_teacher_replicas(teacher_configs, policy_config)  # [CUSTOM]
 
     # Running topology of still-free nodes; each teacher consumes a segment and
     # passes the remainder to the next so teachers don't collide.
@@ -540,12 +626,27 @@ def create_teacher_worker_groups(
         teacher_worker_groups, policy_config["make_sequence_length_divisible_by"]
     )
 
-    # Build alias -> group_alias mapping for deduplication
-    alias_to_group_alias: dict[str, str] = {}
-    model_to_primary: dict[str, str] = {}
-    for tcfg in teacher_configs:
-        model_to_primary[tcfg.model_name] = tcfg.alias
-    for alias, model_name in teacher_model_by_agent_name.items():
-        alias_to_group_alias[alias] = model_to_primary.get(model_name, alias)
-
+    alias_to_group_alias = build_alias_to_group_alias(
+        teacher_model_by_agent_name, teacher_configs
+    )
     return teacher_worker_groups, alias_to_group_alias
+
+
+def build_alias_to_group_alias(
+    teacher_model_by_agent_name: dict[str, str], teacher_configs: Sequence[Any]
+) -> dict[str, list[str]]:
+    """Build alias -> group_alias mapping for deduplication.
+
+    [CUSTOM] Each alias maps to the replica keys of the pool serving its checkpoint path
+    (``[pool]`` without replicas), so aliases sharing a path share one replica pool.
+    """
+    model_to_primary: dict[str, str] = {}
+    pool_replicas: dict[str, list[str]] = {}
+    for tcfg in teacher_configs:
+        model_to_primary[tcfg.model_name] = tcfg.pool
+        pool_replicas.setdefault(tcfg.pool, []).append(tcfg.alias)
+    alias_to_group_alias: dict[str, list[str]] = {}
+    for alias, model_name in teacher_model_by_agent_name.items():
+        pool = model_to_primary.get(model_name, alias)
+        alias_to_group_alias[alias] = list(pool_replicas.get(pool, [pool]))
+    return alias_to_group_alias

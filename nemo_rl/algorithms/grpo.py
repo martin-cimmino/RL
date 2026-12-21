@@ -353,7 +353,7 @@ def setup(
     GRPOSaveState,
     MasterConfig,
     dict[str, Any],
-    dict[str, str],
+    dict[str, list[str]],
 ]:
     """Main entry point for running GRPO algorithm.
 
@@ -640,6 +640,7 @@ def setup(
         opd_cfg = opd_module._opd_cfg(master_config)
         opd_module.check_teacher_system_context(master_config, tokenizer)  # [CUSTOM] OPCD
         teacher_configs = create_teacher_configs_from_opd_config(opd_cfg)
+        opd_module.check_teacher_replicas(teacher_configs, policy_config)  # [CUSTOM]
         for tcfg in teacher_configs:
             opd_teacher_nodes += tcfg.num_nodes
         policy_nodes -= opd_teacher_nodes
@@ -1276,7 +1277,7 @@ def setup(
     # cache (shared key when student == teacher) — both workers write to the
     # same iter_0000000/ path and the second reader gets a truncated file.
     teacher_worker_groups: dict[str, Any] = {}
-    alias_to_group_alias: dict[str, str] = {}
+    alias_to_group_alias: dict[str, list[str]] = {}  # [CUSTOM] alias -> replica keys
     if enable_opd_teachers:
         t0 = time.perf_counter()
         teacher_worker_groups, alias_to_group_alias = (
@@ -3814,7 +3815,7 @@ def async_grpo_train(
     master_config: MasterConfig,
     max_trajectory_age_steps: int = 1,
     teacher_worker_groups: Optional[dict[str, Any]] = None,
-    alias_to_group_alias: Optional[dict[str, str]] = None,
+    alias_to_group_alias: Optional[dict[str, list[str]]] = None,
 ) -> None:
     """Run asynchronous GRPO training with replay buffer.
 

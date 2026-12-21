@@ -63,6 +63,50 @@ class TeacherConfig:
     megatron_cfg_overrides: dict[str, Any]
     # [CUSTOM]
     dtensor_cfg_overrides: dict[str, Any] = field(default_factory=dict)
+    # [CUSTOM] Teacher replicas: ``num_replicas`` worker groups serve one checkpoint. ``pool`` is
+    # the alias the group would have without replicas (the routing key); ``alias`` is the replica's
+    # own key (== pool when num_replicas == 1).
+    pool: str = ""
+    replica_index: int = 0
+    num_replicas: int = 1
+
+    def __post_init__(self):
+        if not self.pool:
+            self.pool = self.alias
+
+
+def teacher_replica_key(pool: str, index: int, num_replicas: int) -> str:
+    """[CUSTOM] Worker-group key of one replica: the pool alias itself when unreplicated."""
+    return pool if num_replicas == 1 else f"{pool}-r{index}"
+
+
+def _resolve_num_replicas(
+    pool: str,
+    pool_aliases: list[str],
+    default_cfg: dict[str, Any],
+    overrides: dict[str, Any],
+) -> int:
+    """[CUSTOM] ``num_replicas`` of one pool (one checkpoint path when deduplicated).
+
+    Set it in ``default_teacher_cfg`` (every pool) or in ``teacher_overrides[<alias>]`` for ANY
+    alias of the pool; aliases of one pool that set different values are an error.
+    """
+    explicit = {
+        a: dict(overrides.get(a) or {}).get("num_replicas") for a in pool_aliases
+    }
+    explicit = {a: v for a, v in explicit.items() if v is not None}
+    if len(set(explicit.values())) > 1:
+        raise ValueError(
+            f"Teacher pool '{pool}' (aliases {pool_aliases}, one checkpoint): conflicting "
+            f"teacher_overrides num_replicas {explicit}; set one value."
+        )
+    n = next(iter(explicit.values()), None)
+    if n is None:
+        n = default_cfg.get("num_replicas")
+    n = 1 if n is None else int(n)
+    if n < 1:
+        raise ValueError(f"Teacher pool '{pool}': num_replicas must be >= 1, got {n}")
+    return n
 
 
 def create_teacher_configs_from_opd_config(
@@ -72,6 +116,8 @@ def create_teacher_configs_from_opd_config(
 
     Handles deduplication (multiple aliases sharing one checkpoint produce
     one TeacherConfig) and per-teacher overrides on top of defaults.
+    [CUSTOM] A pool with ``num_replicas`` N > 1 yields N configs (keys ``<pool>-r<i>``), one
+    worker group each; node reservation sums them.
     """
     teacher_model_by_agent_name: dict[str, str] = dict(
         opd_cfg.get("teacher_model_by_agent_name", {})
@@ -91,29 +137,44 @@ def create_teacher_configs_from_opd_config(
 
         # defaults <- per-alias override, then validated/typed by the schema.
         merged = {**default_cfg, **dict(overrides.get(alias, {}))}
+        merged.pop("num_replicas", None)  # [CUSTOM] resolved per pool below
         res = TeacherResourceConfig(**merged)
 
         # Unknown top-level keys (extra="allow") fold into megatron_cfg_overrides;
         # explicit megatron_cfg_overrides take precedence.
         all_overrides = {**(res.model_extra or {}), **res.megatron_cfg_overrides}
 
-        configs.append(
-            TeacherConfig(
-                alias=alias,
-                model_name=model_name,
-                tensor_model_parallel_size=res.tensor_model_parallel_size,
-                pipeline_model_parallel_size=res.pipeline_model_parallel_size,
-                context_parallel_size=res.context_parallel_size,
-                expert_model_parallel_size=res.expert_model_parallel_size,
-                num_nodes=res.num_nodes,
-                gpus_per_node=res.gpus_per_node,
-                precision=res.precision,
-                micro_batch_size=res.micro_batch_size,
-                megatron_cfg_overrides=all_overrides,
-                dtensor_cfg_overrides=dict(res.dtensor_cfg_overrides),  # [CUSTOM]
-            )
+        # [CUSTOM] teacher replicas
+        pool_aliases = (
+            [a for a, m in teacher_model_by_agent_name.items() if m == model_name]
+            if deduplicate
+            else [alias]
         )
+        num_replicas = _resolve_num_replicas(alias, pool_aliases, default_cfg, overrides)
+        for r in range(num_replicas):
+            configs.append(
+                TeacherConfig(
+                    alias=teacher_replica_key(alias, r, num_replicas),
+                    model_name=model_name,
+                    tensor_model_parallel_size=res.tensor_model_parallel_size,
+                    pipeline_model_parallel_size=res.pipeline_model_parallel_size,
+                    context_parallel_size=res.context_parallel_size,
+                    expert_model_parallel_size=res.expert_model_parallel_size,
+                    num_nodes=res.num_nodes,
+                    gpus_per_node=res.gpus_per_node,
+                    precision=res.precision,
+                    micro_batch_size=res.micro_batch_size,
+                    megatron_cfg_overrides=dict(all_overrides),
+                    dtensor_cfg_overrides=dict(res.dtensor_cfg_overrides),  # [CUSTOM]
+                    pool=alias,
+                    replica_index=r,
+                    num_replicas=num_replicas,
+                )
+            )
 
+    keys = [c.alias for c in configs]
+    if len(set(keys)) != len(keys):
+        raise ValueError(f"Teacher replica keys collide with aliases: {keys}")
     return configs
 
 
