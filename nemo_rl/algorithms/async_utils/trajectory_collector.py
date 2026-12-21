@@ -33,7 +33,12 @@ from torchdata.stateful_dataloader import StatefulDataLoader
 from transformers import PreTrainedTokenizerBase
 
 from nemo_rl.algorithms.grpo import MasterConfig
-from nemo_rl.algorithms.opd import resolve_reference_aliases, teacher_seq_pad_multiple
+from nemo_rl.algorithms.opd import (
+    resolve_reference_aliases,
+    splice_teacher_system_context,
+    teacher_seq_pad_multiple,
+    unsplice_teacher_logprobs,
+)
 from nemo_rl.data.interfaces import DatumSpec
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.environments.interfaces import EnvironmentInterface
@@ -802,7 +807,21 @@ class AsyncTrajectoryCollector:
             group_to_indices[gk].append(i)
 
         B, S = input_ids.shape
-        result = torch.zeros(B, S, dtype=torch.float32)
+        # [CUSTOM] OPCD: rows of aliases with a system context are scored on a spliced prompt
+        # (per row, not per group: deduplicated aliases share a group but not a context).
+        splices = None
+        context_by_alias = opd_cfg.get("teacher_system_context_by_agent_name", {})
+        if any(alias in context_by_alias for alias in reference_aliases):
+            input_ids, input_lengths, splices = splice_teacher_system_context(
+                input_ids,
+                input_lengths,
+                reference_aliases,
+                context_by_alias,
+                self.tokenizer,
+                self._teacher_seq_pad_multiple,
+                opd_cfg.get("teacher_system_context_after_prefix"),
+            )
+        result = torch.zeros(B, input_ids.shape[1], dtype=torch.float32)
         if (
             not group_to_indices
         ):  # 0-sample batch: nothing to route (avoid max_workers=0)
@@ -867,6 +886,8 @@ class AsyncTrajectoryCollector:
         print(
             f"[teacher_logprob] total={total_time:.2f}s for {B} samples across {len(group_to_indices)} teacher(s)"
         )
+        if splices is not None:
+            result = unsplice_teacher_logprobs(result, splices, S)
 
         return result, total_time
 

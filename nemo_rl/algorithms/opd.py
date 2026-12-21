@@ -24,7 +24,8 @@ from __future__ import annotations
 from typing import Any, Optional
 
 import ray
-from pydantic import BaseModel, Field
+import torch
+from pydantic import BaseModel, Field, model_validator
 
 # ---------------------------------------------------------------------------
 # Config schemas
@@ -97,6 +98,27 @@ class OnPolicyDistillationConfig(BaseModel, extra="allow"):
     detailed_metrics: OPDDetailedMetricsConfig = Field(
         default_factory=OPDDetailedMetricsConfig
     )  # [CUSTOM]
+    # [CUSTOM] On-policy context distillation (OPCD, arXiv 2602.12275): per teacher alias, text
+    # the teacher sees appended to the system message; the student is scored without it.
+    teacher_system_context_by_agent_name: dict[str, str] = Field(default_factory=dict)
+    # [CUSTOM] OPCD: when the student's system message starts with this text (the chat template's
+    # default system line), the context goes right after it, i.e. BEFORE an operator prompt that
+    # follows it, instead of at the end of the system message. None: always at the end.
+    teacher_system_context_after_prefix: Optional[str] = None
+
+    @model_validator(mode="after")
+    def _check_teacher_system_context(self) -> "OnPolicyDistillationConfig":
+        for alias, context in self.teacher_system_context_by_agent_name.items():
+            if alias not in self.teacher_model_by_agent_name:
+                raise ValueError(
+                    f"teacher_system_context_by_agent_name has alias '{alias}', which is not in "
+                    f"teacher_model_by_agent_name {sorted(self.teacher_model_by_agent_name)}"
+                )
+            if not context.strip():
+                raise ValueError(
+                    f"teacher_system_context_by_agent_name['{alias}'] is empty"
+                )
+        return self
 
 
 # ---------------------------------------------------------------------------
@@ -224,6 +246,148 @@ def get_teacher_routing_metrics(
             model_unique / max(alias_unique, 1)
         ),
     }
+
+
+# ---------------------------------------------------------------------------
+# [CUSTOM] Teacher system context (on-policy context distillation, OPCD)
+# ---------------------------------------------------------------------------
+# The student's trajectory is scored by the teacher with extra text in the system message.
+# Only the prompt changes: every token from the end of the system block on is copied, so the
+# teacher scores exactly the student's tokens and its logprobs map back by a constant shift.
+# shortcut: ChatML templates only (<|im_start|>role\n...<|im_end|>, the Domyn Edge and Qwen ones);
+# another template family needs its own splice.
+
+
+def add_system_context(
+    token_ids: list[int],
+    context: str,
+    tokenizer: Any,
+    after_prefix: Optional[str] = None,
+) -> tuple[list[int], int, int]:
+    """Return the teacher's token ids for one sequence, with ``context`` in the system message.
+
+    The result is the template's rendering for a system message equal to the student's system
+    content followed by "\\n\\n" + context (just ``context`` if the student has none): appended
+    inside the leading system block, or as a new leading system block when there is none.
+    With ``after_prefix``, a system content starting with it becomes
+    after_prefix + "\\n\\n" + context + the rest (an operator prompt after the template's default line
+    then follows the context, as in vibe_identity.py without --system-prompt-after-operator);
+    a system block with a tools section keeps appending at the end.
+
+    Returns:
+        (teacher_ids, start, shift): ``teacher_ids[p + shift] == token_ids[p]`` for every
+        ``p >= start``. Positions before ``start`` (the system block) have no counterpart.
+    """
+    context = context.strip()
+    im_start, im_end = tokenizer.convert_tokens_to_ids(["<|im_start|>", "<|im_end|>"])
+    if token_ids and token_ids[0] == im_start and im_end in token_ids:
+        end = token_ids.index(im_end)
+        # Special tokens bound the block, so re-encoding its text matches the template's tokenization.
+        header = tokenizer.decode(
+            token_ids[1:end],
+            skip_special_tokens=False,
+            clean_up_tokenization_spaces=False,
+        )
+        if header.startswith("system\n"):
+            body = header[len("system\n") :]
+            rest = body[len(after_prefix) :] if after_prefix and body.startswith(after_prefix) else None
+            # shortcut: with tools the template puts its tools block between the default line and the
+            # operator prompt; that case keeps appending at the end (no OPCD agent uses tools).
+            if rest is not None and "# Tools" not in rest:
+                text = "system\n" + after_prefix + "\n\n" + context + rest
+            else:
+                text = "system\n" + body + ("\n\n" if body else "") + context
+            block = [im_start] + tokenizer.encode(text, add_special_tokens=False)
+            return block + token_ids[end:], end, len(block) - end
+    block = (
+        [im_start]
+        + tokenizer.encode("system\n" + context, add_special_tokens=False)
+        + [im_end]
+        + tokenizer.encode("\n", add_special_tokens=False)
+    )
+    return block + token_ids, 0, len(block)
+
+
+def splice_teacher_system_context(
+    input_ids: torch.Tensor,
+    input_lengths: Optional[torch.Tensor],
+    aliases: list[str],
+    context_by_alias: dict[str, str],
+    tokenizer: Any,
+    pad_multiple: int,
+    after_prefix: Optional[str] = None,
+) -> tuple[torch.Tensor, torch.Tensor, list[tuple[int, int, int]]]:
+    """Build the teacher batch: rows routed to an alias with a context get it added.
+
+    Returns:
+        (teacher_input_ids [B, S_t] padded to ``pad_multiple``, teacher_input_lengths [B] int32,
+        splices: per row (student length, start, shift) for ``unsplice_teacher_logprobs``).
+    """
+    B, S = input_ids.shape
+    lengths = input_lengths.tolist() if input_lengths is not None else [S] * B
+    rows: list[list[int]] = []
+    splices: list[tuple[int, int, int]] = []
+    for i in range(B):
+        ids = input_ids[i, : lengths[i]].tolist()
+        start, shift = 0, 0
+        if aliases[i] in context_by_alias:
+            ids, start, shift = add_system_context(
+                ids, context_by_alias[aliases[i]], tokenizer, after_prefix
+            )
+        rows.append(ids)
+        splices.append((lengths[i], start, shift))
+    S_t = max(len(r) for r in rows)
+    S_t = -(-S_t // pad_multiple) * pad_multiple
+    teacher_ids = torch.full((B, S_t), tokenizer.pad_token_id, dtype=input_ids.dtype)
+    for i, r in enumerate(rows):
+        teacher_ids[i, : len(r)] = torch.tensor(r, dtype=input_ids.dtype)
+    teacher_lengths = torch.tensor([len(r) for r in rows], dtype=torch.int32)
+    return teacher_ids, teacher_lengths, splices
+
+
+def unsplice_teacher_logprobs(
+    teacher_logprobs: torch.Tensor, splices: list[tuple[int, int, int]], S: int
+) -> torch.Tensor:
+    """Map teacher logprobs [B, S_t] back to the student's positions [B, S].
+
+    Positions without a counterpart (the system block, padding) are 0; they are prompt or
+    padding tokens, which the OPD advantage and metrics mask out.
+    """
+    out = torch.zeros(teacher_logprobs.shape[0], S, dtype=teacher_logprobs.dtype)
+    for i, (n, start, shift) in enumerate(splices):
+        out[i, start:n] = teacher_logprobs[i, start + shift : n + shift]
+    return out
+
+
+def check_teacher_system_context(master_config: Any, tokenizer: Any) -> None:
+    """Fail at setup if teacher system contexts are configured but cannot be applied.
+
+    Checks the tokenizer is ChatML and that rollouts leave room for the context: the teacher's
+    sequence is the student's plus the context, and must fit ``max_total_sequence_length``
+    (with sequence packing a longer one fails in the teacher mid-run).
+    """
+    contexts = _opd_cfg(master_config).get("teacher_system_context_by_agent_name", {})
+    if not contexts:
+        return
+    for token in ("<|im_start|>", "<|im_end|>"):
+        token_id = tokenizer.convert_tokens_to_ids(token)
+        if token_id is None or token_id == tokenizer.unk_token_id:
+            raise ValueError(
+                f"teacher_system_context_by_agent_name needs a ChatML tokenizer; '{token}' is not a token"
+            )
+    # The new-block case is the largest increase; +2 covers a re-merge at the end of an existing block.
+    headroom = 2 + max(
+        len(add_system_context([], c, tokenizer)[0]) for c in contexts.values()
+    )
+    policy = master_config.policy
+    max_len = policy["max_total_sequence_length"]
+    max_model_len = policy["generation"]["vllm_cfg"]["max_model_len"]
+    if max_model_len + headroom > max_len:
+        raise ValueError(
+            f"teacher_system_context_by_agent_name adds up to {headroom} tokens to the teacher's "
+            f"sequence: set policy.generation.vllm_cfg.max_model_len <= {max_len - headroom} "
+            f"(now {max_model_len}, policy.max_total_sequence_length {max_len})."
+        )
 
 
 # ---------------------------------------------------------------------------
