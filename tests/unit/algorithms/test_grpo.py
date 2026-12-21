@@ -677,6 +677,13 @@ class StubReplayBuffer:
         mock.remote = MagicMock(return_value=[])
         return mock
 
+    @property
+    def pop_expired_prompt_uids(self):
+        """Prompt ids of groups evicted as expired - none in these tests."""
+        mock = MagicMock()
+        mock.remote = MagicMock(return_value=[])
+        return mock
+
 
 class StubAsyncTrajectoryCollector:
     """Non-Ray stub of AsyncTrajectoryCollector for unit testing
@@ -3521,3 +3528,114 @@ class TestValRowFlags:
     def test_row_count_mismatch_raises(self):
         with pytest.raises(ValueError):
             _val_row_flags({"env_masked": torch.tensor([True])}, 2)
+
+
+# [CUSTOM-WAIT-SAVE-BY 2026-12-21] checkpoint_must_save_by inside the async wait loops.
+class _ScriptedTimeout:
+    """TimeoutChecker stand-in: check_save answers from a script, then False."""
+
+    def __init__(self, answers):
+        self.answers = list(answers)
+        self.calls = 0
+
+    def __call__(self, *args, **kwargs):
+        return self
+
+    def start_iterations(self):
+        pass
+
+    def mark_iteration(self):
+        pass
+
+    def check_save(self):
+        self.calls += 1
+        return self.answers.pop(0) if self.answers else False
+
+
+def _run_async_with_timeout(mock_grpo_components, timeout_answers, sample_ok_calls):
+    """async_grpo_train where sample() forms a step only for its first sample_ok_calls calls."""
+    mock_batch = next(iter(mock_grpo_components["train_dataloader"]))
+    master_config = mock_grpo_components["master_config"]
+    master_config.grpo["max_num_steps"] = 5
+    master_config.grpo["max_num_epochs"] = 1
+    master_config.grpo["val_period"] = 0
+    master_config.grpo["val_at_start"] = False
+    master_config.grpo["val_at_end"] = False
+    master_config.grpo["use_dynamic_sampling"] = False
+    master_config.checkpointing["enabled"] = True
+    master_config.checkpointing["save_period"] = 100
+    master_config.checkpointing["metric_name"] = None
+    master_config.policy["generation"]["colocated"]["enabled"] = False
+    policy = mock_grpo_components["policy"]
+    checkpointer = mock_grpo_components["checkpointer"]
+    checkpointer.init_tmp_checkpoint.return_value = "/fake/ckpt"
+    scripted = _ScriptedTimeout(timeout_answers)
+
+    original_sample = StubReplayBuffer.sample
+    calls = {"n": 0}
+
+    def limited_sample(self):
+        real = original_sample.fget(self)
+
+        def sample(*args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] > sample_ok_calls:
+                return None
+            return real.remote(*args, **kwargs)
+
+        return MagicMock(remote=MagicMock(side_effect=sample))
+
+    with (
+        patch.object(StubReplayBuffer, "sample", property(limited_sample)),
+        mock_async_grpo_infrastructure(
+            mock_batch, {"mean_gen_tokens_per_sample": 2.0}
+        ),
+        _patched_logprob_phase(policy),
+        patch("nemo_rl.algorithms.grpo.TimeoutChecker", scripted),
+        patch("nemo_rl.algorithms.grpo.torch.save"),
+        patch("nemo_rl.algorithms.grpo.time.sleep"),
+    ):
+        async_grpo_train(
+            policy,
+            _mock_policy_generation(),
+            mock_grpo_components["train_dataloader"],
+            mock_grpo_components["val_dataloader"],
+            mock_grpo_components["tokenizer"],
+            mock_grpo_components["loss_fn"],
+            mock_grpo_components["task_to_env"],
+            mock_grpo_components["val_task_to_env"],
+            mock_grpo_components["logger"],
+            checkpointer,
+            _default_grpo_save_state(),
+            master_config,
+        )
+    return policy, checkpointer, scripted
+
+
+def test_async_save_by_timeout_in_step_wait_saves_and_stops(mock_grpo_components):
+    # Step 1 trains (normal-path check: False), step 2 never fills: the wait loop
+    # sees the timeout, saves step 1 and stops.
+    policy, checkpointer, scripted = _run_async_with_timeout(
+        mock_grpo_components, timeout_answers=[False, False, True], sample_ok_calls=1
+    )
+    assert policy.train.call_count == 1
+    saved_steps = [c.args[0] for c in checkpointer.init_tmp_checkpoint.call_args_list]
+    assert saved_steps == [1]
+    assert scripted.calls == 3
+
+
+def test_async_save_by_timeout_in_initial_wait_stops_without_training(
+    mock_grpo_components,
+):
+    # The buffer never holds a full first step: the initial wait loop stops.
+    with patch.object(
+        StubReplayBuffer,
+        "has_complete_batch",
+        property(lambda self: MagicMock(remote=MagicMock(return_value=False))),
+    ):
+        policy, checkpointer, scripted = _run_async_with_timeout(
+            mock_grpo_components, timeout_answers=[False, True], sample_ok_calls=0
+        )
+    assert policy.train.call_count == 0
+    assert checkpointer.init_tmp_checkpoint.call_count == 0
+    assert scripted.calls == 2

@@ -44,6 +44,7 @@ from nemo_rl.data.interfaces import DatumSpec
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.environments.interfaces import EnvironmentInterface
 from nemo_rl.experience.rollouts import (
+    RolloutGroupTimeoutError,
     run_async_multi_turn_rollout,
 )
 from nemo_rl.models.generation.interfaces import GenerationInterface
@@ -51,6 +52,56 @@ from nemo_rl.models.generation.interfaces import GenerationInterface
 # [CUSTOM-GAPFILL-CURRENT] Backstop re-check period of a paused collection loop; wakes normally
 # come from set_weight_version (refit) and _maybe_release_target (a reservation released).
 _GENERATION_LIMIT_RECHECK_S = 60.0
+
+# [CUSTOM-STALL-DIAG 2026-12-21] Default of async_grpo.stall_diagnostics_interval_s.
+DEFAULT_STALL_DIAGNOSTICS_INTERVAL_S = 1800.0
+
+
+class StallMonitor:
+    """[CUSTOM-STALL-DIAG 2026-12-21] Tells a trainer wait loop when to log diagnostics.
+
+    update(progress) returns how long progress has been unchanged when that reaches
+    interval_s, then again once per interval_s while it stays unchanged; otherwise None.
+    interval_s None or <= 0 disables it.
+    """
+
+    _UNSET = object()
+
+    def __init__(self, interval_s: Optional[float], clock=time.time):
+        self.interval_s = float(interval_s) if interval_s else 0.0
+        self._clock = clock
+        self._progress: Any = self._UNSET
+        self._since = 0.0
+        self._last_log = 0.0
+
+    def update(self, progress: Any) -> Optional[float]:
+        if self.interval_s <= 0:
+            return None
+        now = self._clock()
+        if progress != self._progress:
+            self._progress = progress
+            self._since = self._last_log = now
+            return None
+        if now - self._last_log >= self.interval_s:
+            self._last_log = now
+            return now - self._since
+        return None
+
+
+def format_inflight_workers(info: dict[str, Any]) -> str:
+    """[CUSTOM-STALL-DIAG 2026-12-21] Text of AsyncTrajectoryCollector.get_inflight_workers."""
+    lines = [
+        f"   {info['num_inflight']} prompt-group workers in flight, per target: "
+        f"{dict(sorted(info['per_target'].items()))}"
+    ]
+    for w in info["oldest"]:
+        started = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(w["start_time"]))
+        lines.append(
+            f"   - target {w['target']} (gen v{w['generation_weight_version']}), "
+            f"prompt_idx {w['prompt_idx']}, uid {w['prompt_uid']}, dataset idx "
+            f"{w['dataset_idx']}, started {started} ({w['age_s'] / 60:.1f} min ago)"
+        )
+    return "\n".join(lines)
 
 TokenizerType = PreTrainedTokenizerBase
 
@@ -242,6 +293,38 @@ class AsyncTrajectoryCollector:
         self._prompt_failures: dict[int, int] = {}
         self._num_dropped_prompts = 0
 
+        # [CUSTOM-GROUP-TIMEOUT 2026-12-21] A prompt group whose NeMo-Gym rollout has not
+        # returned after rollout_group_timeout_s is cancelled and goes through the failure
+        # path (requeued, counts towards max_prompt_retries; its target is released short
+        # and gap-filled). None: wait forever (upstream behaviour).
+        timeout_s = async_cfg.get("rollout_group_timeout_s")
+        self._rollout_group_timeout_s: Optional[float] = (
+            float(timeout_s) if timeout_s is not None else None
+        )
+        if self._rollout_group_timeout_s is not None:
+            if self._rollout_group_timeout_s <= 0:
+                raise ValueError(
+                    "async_grpo.rollout_group_timeout_s must be > 0 or null, got "
+                    f"{timeout_s}"
+                )
+            print(
+                f"⏰ Prompt-group rollout timeout: {self._rollout_group_timeout_s:.0f}s "
+                "(NeMo-Gym rollouts only)"
+            )
+        # [CUSTOM-TARGET-CAP 2026-12-21] Weight version v trains step v (0-based), and the
+        # trainer stops at max_num_steps, so targets >= max_num_steps are never trained:
+        # never reserve them (rl-bug C).
+        max_num_steps = grpo_cfg.get("max_num_steps")
+        self._max_num_steps: Optional[int] = (
+            int(max_num_steps) if max_num_steps is not None else None
+        )
+        # [CUSTOM-STALL-DIAG 2026-12-21] What each live worker generates, and since when.
+        self._worker_info: dict[_threading.Thread, dict[str, Any]] = {}
+
+    def _is_trainable_target(self, target_weight: int) -> bool:
+        """[CUSTOM-TARGET-CAP 2026-12-21] Whether a training step will consume target_weight."""
+        return self._max_num_steps is None or target_weight < self._max_num_steps
+
     def _calculate_target_weights(self, generation_weight_version: int) -> list[int]:
         """Calculate target weight versions for given generation weight version.
 
@@ -261,15 +344,19 @@ class AsyncTrajectoryCollector:
         async_cfg = self.master_config.grpo.get("async_grpo", {})
         max_trajectory_age = async_cfg["max_trajectory_age_steps"]
         if generation_weight_version == self.initial_weight_version:
-            return [
+            targets = [
                 i
                 for i in range(
                     self.initial_weight_version,
                     self.initial_weight_version + max_trajectory_age + 1,
                 )
             ]
-
-        return [generation_weight_version + i for i in range(1, max_trajectory_age + 1)]
+        else:
+            targets = [
+                generation_weight_version + i for i in range(1, max_trajectory_age + 1)
+            ]
+        # [CUSTOM-TARGET-CAP 2026-12-21]
+        return [t for t in targets if self._is_trainable_target(t)]
 
     def _find_target_needing_generation(
         self, generation_weight_version: int
@@ -289,7 +376,9 @@ class AsyncTrajectoryCollector:
         """
         target_weights = self._calculate_target_weights(generation_weight_version)
         candidates = [(target, False) for target in target_weights]
-        if generation_weight_version not in target_weights:
+        if generation_weight_version not in target_weights and (
+            self._is_trainable_target(generation_weight_version)  # [CUSTOM-TARGET-CAP]
+        ):
             candidates.insert(0, (generation_weight_version, True))
         num_prompts = int(self.master_config.grpo["num_prompts_per_step"])
         max_age_steps = int(
@@ -936,9 +1025,11 @@ class AsyncTrajectoryCollector:
         candidates = [target_weight]
         if self._reassign_surplus:
             first = max(target_weight + 1, self.current_weight_version)
-            candidates += list(
-                range(first, generation_weight_version + self._max_age + 1)
-            )
+            candidates += [
+                t
+                for t in range(first, generation_weight_version + self._max_age + 1)
+                if self._is_trainable_target(t)  # [CUSTOM-TARGET-CAP 2026-12-21]
+            ]
         with self._claim_lock:
             for target in candidates:
                 if target < self.current_weight_version:
@@ -1159,6 +1250,28 @@ class AsyncTrajectoryCollector:
             f"({queued} queued for regeneration, {len(pending) - queued} in the replay buffer)"
         )
 
+    def get_inflight_workers(self, limit: int = 10) -> dict[str, Any]:
+        """[CUSTOM-STALL-DIAG 2026-12-21] Live prompt-group workers, oldest first.
+
+        Returns num_inflight, per_target (target -> live workers) and oldest (up to
+        limit dicts: target, generation_weight_version, prompt_idx, prompt_uid,
+        dataset_idx, start_time, age_s).
+        """
+        now = time.time()
+        with self._threads_lock:
+            infos = [dict(i) for t, i in self._worker_info.items() if t.is_alive()]
+        per_target: dict[int, int] = {}
+        for info in infos:
+            per_target[info["target"]] = per_target.get(info["target"], 0) + 1
+        infos.sort(key=lambda i: i["start_time"])
+        for info in infos:
+            info["age_s"] = now - info["start_time"]
+        return {
+            "num_inflight": len(infos),
+            "per_target": per_target,
+            "oldest": infos[:limit],
+        }
+
     def _cleanup_finished_threads(self) -> None:
         with self._threads_lock:
             finished = {t for t in self._inflight_threads if not t.is_alive()}
@@ -1337,6 +1450,21 @@ class AsyncTrajectoryCollector:
         # "surplus" (target already full), "pushed", or None (error/shutdown).
         outcome: Optional[str] = None
         claim_target: Optional[int] = None
+        # [CUSTOM-STALL-DIAG 2026-12-21] Recorded for get_inflight_workers.
+        start_time = time.time()
+        try:
+            dataset_idx = int(repeated_batch["idx"][0])
+        except Exception:
+            dataset_idx = None
+        with self._threads_lock:
+            self._worker_info[_threading.current_thread()] = {
+                "target": target_weight_version,
+                "generation_weight_version": generation_weight_version,
+                "prompt_idx": prompt_idx,
+                "prompt_uid": prompt_uid,
+                "dataset_idx": dataset_idx,
+                "start_time": start_time,
+            }
         try:
             # Import here to avoid circular dependency
             from nemo_rl.algorithms.grpo import _should_use_nemo_gym
@@ -1356,6 +1484,7 @@ class AsyncTrajectoryCollector:
                     generation_config=generation_config,
                     max_rollout_turns=None,
                     greedy=False,
+                    timeout_s=self._rollout_group_timeout_s,
                 )
                 final_batch = nemo_gym_rollout_result.final_batch
                 rollout_metrics = nemo_gym_rollout_result.rollout_metrics
@@ -1612,12 +1741,23 @@ class AsyncTrajectoryCollector:
                     import traceback
 
                     traceback.print_exc()
+        except RolloutGroupTimeoutError as e:
+            # [CUSTOM-GROUP-TIMEOUT 2026-12-21] Same path as any failed worker (finally).
+            print(
+                f"⏰ Prompt-group rollout timed out (prompt_idx {prompt_idx}, uid "
+                f"{prompt_uid}, dataset idx {dataset_idx}, target_weight "
+                f"{target_weight_version}, gen v{generation_weight_version}, age "
+                f"{time.time() - start_time:.0f}s): {e}; cancelled, prompt requeued as a "
+                f"failed attempt (max_prompt_retries {self._max_prompt_retries})"
+            )
         except Exception as e:
             print(f"❌ Error in prompt group worker: {e}")
             import traceback
 
             traceback.print_exc()
         finally:
+            with self._threads_lock:
+                self._worker_info.pop(_threading.current_thread(), None)
             if outcome is None:
                 # [CUSTOM] Error or shutdown: free the claim, if any, and keep the
                 # prompt pending (saved at the next checkpoint); while running

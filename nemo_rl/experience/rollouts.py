@@ -1419,6 +1419,31 @@ def _per_agent_scalar_metrics(agent_name: str, agent_results: list[dict]) -> dic
     return metrics
 
 
+class RolloutGroupTimeoutError(TimeoutError):
+    """[CUSTOM-GROUP-TIMEOUT 2026-12-21] A NeMo-Gym run_rollouts call outlived its deadline."""
+
+
+def _get_rollouts_with_deadline(rollouts_ref: Any, timeout_s: Optional[float]) -> Any:
+    """ray.get of a run_rollouts ref, giving up after timeout_s seconds (None: no limit).
+
+    [CUSTOM-GROUP-TIMEOUT 2026-12-21] On expiry the actor task is cancelled (run_rollouts is
+    an async actor method, so its awaits get CancelledError) and RolloutGroupTimeoutError
+    is raised for the caller's failure path.
+    """
+    if timeout_s is None:
+        return ray.get(rollouts_ref)
+    ready, _ = ray.wait([rollouts_ref], timeout=timeout_s)
+    if not ready:
+        try:
+            ray.cancel(rollouts_ref)
+        except Exception as e:
+            print(f"⚠️ ray.cancel of a timed-out run_rollouts failed: {e}")
+        raise RolloutGroupTimeoutError(
+            f"run_rollouts did not return within {timeout_s:.0f}s"
+        )
+    return ray.get(rollouts_ref)
+
+
 def run_async_nemo_gym_rollout(
     policy_generation: GenerationInterface,
     input_batch: BatchedDataDict[DatumSpec],
@@ -1429,8 +1454,13 @@ def run_async_nemo_gym_rollout(
     max_rollout_turns: Optional[int] = None,
     greedy: bool = False,
     effort_config: Optional[EffortLevelsConfig] = None,
+    timeout_s: Optional[float] = None,
 ) -> AsyncNemoGymRolloutResult:
-    """Run multi-turn rollouts with NeMo-Gym. Please refer to the `run_async_multi_turn_rollout` docs for more information on the parameters."""
+    """Run multi-turn rollouts with NeMo-Gym. Please refer to the `run_async_multi_turn_rollout` docs for more information on the parameters.
+
+    timeout_s: [CUSTOM-GROUP-TIMEOUT 2026-12-21] raise RolloutGroupTimeoutError if
+    run_rollouts has not returned after this many seconds (None: wait forever).
+    """
     # We accept max_seq_len for API parity with the other rollout paths, but NeMo-Gym
     # still relies on the underlying model server's configured context/window limits.
     # We leverage the same `extra_env_info` key as `run_async_multi_turn_rollout`.
@@ -1493,10 +1523,11 @@ def run_async_nemo_gym_rollout(
 
     with timer.time(f"{timer_prefix}/run_rollouts"):
         nemo_gym_environment = task_to_env["nemo_gym"]
-        results, rollout_loop_timing_metrics = ray.get(
+        results, rollout_loop_timing_metrics = _get_rollouts_with_deadline(
             nemo_gym_environment.run_rollouts.remote(
                 nemo_gym_rows, tokenizer, timer_prefix
-            )
+            ),
+            timeout_s,
         )
 
         # Tensorize all token ids

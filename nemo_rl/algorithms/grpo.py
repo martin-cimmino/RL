@@ -175,6 +175,18 @@ class AsyncGRPOConfig(TypedDict):
     # semaphore. Default num_prompts_per_step * max_trajectory_age_steps *
     # groups_multiplier.
     max_concurrent_generations: NotRequired[int]
+    # [CUSTOM-GROUP-TIMEOUT 2026-12-21] Seconds a prompt group's NeMo-Gym rollout
+    # (run_rollouts) may take before it is cancelled and its prompt requeued as a
+    # failed attempt (max_prompt_retries); its target is released short and
+    # gap-filled. Backstop for rollouts that never return (job 20068, step 191).
+    # Must exceed the longest real rollout: ~7200 for 128k agentic MOPD, ~1800 for
+    # 16k OPCD. Default None: no limit.
+    rollout_group_timeout_s: NotRequired[Optional[float]]
+    # [CUSTOM-STALL-DIAG 2026-12-21] When the trainer waits and the groups still
+    # needed for its step have not changed for this many seconds, log the oldest
+    # in-flight prompt-group workers, then again every interval. Default 1800;
+    # null or 0 disables.
+    stall_diagnostics_interval_s: NotRequired[Optional[float]]
 
 
 class AdvEstimatorConfig(TypedDict):
@@ -3865,6 +3877,11 @@ def async_grpo_train(
 
     # Import async utilities only when needed
     from nemo_rl.algorithms.async_utils import AsyncTrajectoryCollector, ReplayBuffer
+    from nemo_rl.algorithms.async_utils.trajectory_collector import (
+        DEFAULT_STALL_DIAGNOSTICS_INTERVAL_S,
+        StallMonitor,
+        format_inflight_workers,
+    )
 
     timer = Timer()
     timeout = TimeoutChecker(
@@ -3908,6 +3925,37 @@ def async_grpo_train(
     data_finished = False
     end_of_data = False
     last_saved_step = step
+    # [CUSTOM-WAIT-SAVE-BY 2026-12-21] Set when checkpoint_must_save_by is reached
+    # while waiting for a step's groups (the normal path checks it after a step).
+    stopped_by_timeout = False
+    # [CUSTOM-STALL-DIAG 2026-12-21] See AsyncGRPOConfig.stall_diagnostics_interval_s.
+    stall_monitor = StallMonitor(
+        master_config.grpo["async_grpo"].get(
+            "stall_diagnostics_interval_s", DEFAULT_STALL_DIAGNOSTICS_INTERVAL_S
+        )
+    )
+
+    def log_stall(target: int, needed: int, buffer_size: int) -> None:
+        """[CUSTOM-STALL-DIAG 2026-12-21] Log in-flight workers if the wait stalls.
+
+        Progress is the groups the step still needs (with flexible sampling, also the
+        buffer size, since any group in the window counts).
+        """
+        stalled_s = stall_monitor.update(
+            (target, needed, buffer_size if flexible_sampling else None)
+        )
+        if stalled_s is None:
+            return
+        try:
+            info = ray.get(trajectory_collector.get_inflight_workers.remote(10))
+            print(
+                f"🐢 Stall: step for target {target} still needs {needed} groups, "
+                f"unchanged for {stalled_s / 60:.1f} min\n"
+                + format_inflight_workers(info),
+                flush=True,
+            )
+        except Exception as e:
+            print(f"⚠️ Stall diagnostics failed: {e}")
     # [CUSTOM] Last step validated, so the end of the data validates the steps
     # trained since, independently of whether they still need a checkpoint.
     last_validated_step = step
@@ -4162,12 +4210,22 @@ def async_grpo_train(
             print("🏁 All data epochs are done; nothing left to train")
             data_finished = True
             break
+        # [CUSTOM-WAIT-SAVE-BY 2026-12-21] Nothing trained since the checkpoint
+        # this run started from: stop without saving.
+        if timeout.check_save():
+            print(
+                f"⏰ checkpoint_must_save_by reached while waiting for step {step + 1}",
+                flush=True,
+            )
+            stopped_by_timeout = True
+            break
 
         trajectories_needed = ray.get(
             replay_buffer.get_trajectories_needed.remote(
                 step, num_prompts_per_step, max_trajectory_age_steps
             )
         )
+        log_stall(step, trajectories_needed, buffer_size_current)
         if buffer_size_current >= min_trajectories_needed and trajectories_needed > 0:
             print(
                 f"  ⏳ Gap-filling in progress: need {trajectories_needed} more "
@@ -4177,7 +4235,8 @@ def async_grpo_train(
         wait_iterations += 1
         time.sleep(1.0)
 
-    print(f"✅ Buffer ready for step {step}! Starting training loop...")
+    if not stopped_by_timeout:
+        print(f"✅ Buffer ready for step {step}! Starting training loop...")
 
     # [CUSTOM] Validation and checkpointing as functions, so a run that ends on
     # used-up data while waiting for a step that will never fill can still
@@ -4322,7 +4381,11 @@ def async_grpo_train(
 
     # Main training loop
     try:
-        while step < master_config.grpo["max_num_steps"] and not data_finished:
+        while (
+            step < master_config.grpo["max_num_steps"]
+            and not data_finished
+            and not stopped_by_timeout
+        ):
             print(
                 f"\n{'=' * 25} Step {step + 1}/{master_config.grpo['max_num_steps']} {'=' * 25}"
             )
@@ -4379,6 +4442,24 @@ def async_grpo_train(
                             )
                             data_finished = True
                             break
+                        # [CUSTOM-WAIT-SAVE-BY 2026-12-21] Saved after the loop.
+                        if timeout.check_save():
+                            print(
+                                "⏰ checkpoint_must_save_by reached while waiting "
+                                f"for step {step + 1}",
+                                flush=True,
+                            )
+                            stopped_by_timeout = True
+                            break
+                        # [CUSTOM-STALL-DIAG 2026-12-21]
+                        groups_needed = ray.get(
+                            replay_buffer.get_trajectories_needed.remote(
+                                weight_version,
+                                num_prompt_groups_needed,
+                                max_trajectory_age_steps,
+                            )
+                        )
+                        log_stall(weight_version, groups_needed, buffer_size_current)
 
                         # Get buffer debug info to help diagnose the issue
                         buffer_debug = ray.get(replay_buffer.get_debug_info.remote())
@@ -5064,6 +5145,16 @@ def async_grpo_train(
             print(
                 f"Finished max_num_epochs={max_num_epochs} data epochs "
                 f"({step} steps), stopping training.",
+                flush=True,
+            )
+        # [CUSTOM-WAIT-SAVE-BY 2026-12-21] As the normal timeout path: save the
+        # steps trained since the last checkpoint, then stop.
+        if stopped_by_timeout:
+            if master_config.checkpointing["enabled"] and step > last_saved_step:
+                save_checkpoint(step, None, None)
+            print(
+                "Timeout has been reached while waiting for a step, stopping "
+                f"training early ({step} steps)",
                 flush=True,
             )
 

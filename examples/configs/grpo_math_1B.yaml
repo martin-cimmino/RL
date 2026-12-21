@@ -78,6 +78,13 @@ grpo:
     # [CUSTOM] Optional cap on in-flight generations (default:
     # num_prompts_per_step * max_trajectory_age_steps * groups_multiplier).
     # max_concurrent_generations: 64
+    # [CUSTOM-GROUP-TIMEOUT] Cancel and requeue a prompt group whose NeMo-Gym rollout
+    # has not returned after this many seconds (null: no limit). Must exceed the
+    # longest real rollout (~7200 for 128k agentic, ~1800 for 16k).
+    # rollout_group_timeout_s: 7200
+    # [CUSTOM-STALL-DIAG] Log the oldest in-flight workers when the trainer's step
+    # has made no progress for this many seconds (default 1800; null/0: off).
+    # stall_diagnostics_interval_s: 1800
 
 loss_fn:
   reference_policy_kl_penalty: 0.01
