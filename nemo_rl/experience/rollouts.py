@@ -1088,6 +1088,42 @@ def _response_hit_output_cap(response: dict) -> bool:
     return incomplete_details.get("reason") == "max_output_tokens"
 
 
+def _generation_hit_output_cap(message_log: list, max_output_tokens: Optional[int]) -> bool:
+    """[CUSTOM] True if any model call generated max_output_tokens tokens.
+
+    vLLM reports finish_reason "tool_calls", not "length", when its tool parser finds a call in a
+    generation that ran into the cap, so Gym sets no incomplete_details and a 64k generation of
+    valid calls followed by salad was scored and trained as finished (2026-12-21 code+IF rollout
+    audit: oldrecipe step 160 sample 853, reward 1). The token count does not depend on the parser.
+    """
+    if not max_output_tokens:
+        return False
+    return any(
+        m["role"] == "assistant" and len(m["token_ids"]) >= max_output_tokens
+        for m in message_log
+    )
+
+
+def _thinking_left_open(response: dict) -> bool:
+    """[CUSTOM] True if a model call opened <think> (or its prompt did) and never closed it.
+
+    Such a call's text is all reasoning, so Gym sees no answer and simple_agent prompts the model
+    again; a later call then answers and the rollout's reward also trains the broken first call,
+    though a deployment, which does not retry, would return no answer (2026-12-21 code+IF rollout
+    audit: 3 rewarded in the v4 runs, e.g. oldrecipe step 147 sample 275). Uses the prompt and
+    generation strings that nemo_gym.py decodes onto each output item.
+    """
+    for item in response.get("output") or []:
+        generation = item.get("generation_str")
+        if generation is None:
+            continue
+        prompt = item.get("prompt_str") or ""
+        opened = prompt.rstrip().endswith("<think>") or generation.lstrip().startswith("<think>")
+        if opened and "</think>" not in generation:
+            return True
+    return False
+
+
 def _response_has_final_answer(response: dict) -> bool:
     """True if the response holds a tool call or non-empty assistant text (reasoning alone does not count)."""
     for item in response.get("output") or []:
@@ -1121,8 +1157,9 @@ def run_async_nemo_gym_rollout(
     NOT applied on this path, so without it a call can run to max_model_len.
 
     [CUSTOM] zero_reward_without_final_answer: set the reward to 0 for rollouts whose last model
-    call hit max_output_tokens or produced neither a tool call nor non-empty assistant text
-    (e.g. never closed </think>). Gym verifiers score the final text only, and some score ""
+    call hit max_output_tokens (by Gym's incomplete_details or by its generated token count) or
+    produced neither a tool call nor non-empty assistant text, or if any call left an opened
+    <think> unclosed. Gym verifiers score the final text only, and some score ""
     as a pass (instruction_following: ~27% of train prompts), which rewards degenerate
     rollouts. The verifier's own reward is kept as full_result["ungated_reward"].
     """
@@ -1191,8 +1228,12 @@ def run_async_nemo_gym_rollout(
     for r in results:
         full_result = r["full_result"]
         response = full_result.get("response") or {}
-        full_result["hit_output_cap"] = _response_hit_output_cap(response)
-        full_result["no_final_answer"] = not _response_has_final_answer(response)
+        full_result["hit_output_cap"] = _response_hit_output_cap(
+            response
+        ) or _generation_hit_output_cap(r["message_log"], max_output_tokens)
+        full_result["no_final_answer"] = not _response_has_final_answer(
+            response
+        ) or _thinking_left_open(response)
         full_result["ungated_reward"] = full_result["reward"]
         if zero_reward_without_final_answer and (
             full_result["hit_output_cap"] or full_result["no_final_answer"]
